@@ -15,16 +15,16 @@ static void eg_internal_free_strings(void) {
 }
 static const char *eg_internal_string_concat(const char *left, const char *right) {
     if (!eg_string_cleanup_registered) {
-        if (atexit(eg_internal_free_strings) != 0) { fputs("cannot register string cleanup\n", stderr); exit(1); }
+		if (atexit(eg_internal_free_strings) != 0) { fputs("cannot register string cleanup\n", stderr); exit(1); }
         eg_string_cleanup_registered = true;
     }
     size_t left_len = strlen(left), right_len = strlen(right);
-    if (right_len == SIZE_MAX || left_len > SIZE_MAX - right_len - 1) { fputs("string too large\n", stderr); exit(1); }
+	if (right_len == SIZE_MAX || left_len > SIZE_MAX - right_len - 1) { fputs("string too large\n", stderr); exit(1); }
     char *result = malloc(left_len + right_len + 1);
-    if (result == NULL) { fputs("out of memory\n", stderr); exit(1); }
+	if (result == NULL) { fputs("out of memory\n", stderr); exit(1); }
     memcpy(result, left, left_len); memcpy(result + left_len, right, right_len + 1);
     eg_string_node *node = malloc(sizeof *node);
-    if (node == NULL) { free(result); fputs("out of memory\n", stderr); exit(1); }
+	if (node == NULL) { free(result); fputs("out of memory\n", stderr); exit(1); }
     node->value = result; node->next = eg_allocated_strings; eg_allocated_strings = node;
     return result;
 }
