@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
@@ -81,8 +81,26 @@ impl Type {
 	}
 }
 
+fn parse_parameter_type(token: &Token) -> Result<(&str, ParamMode), CompileError> {
+	if let Some(base) = token.text.strip_suffix("tak") {
+		if Type::parse(base).is_some() { return Ok((base, ParamMode::Take)); }
+	}
+	if let Some(base) = token.text.strip_suffix("mu") {
+		if Type::parse(base).is_some() { return Ok((base, ParamMode::MutBorrow)); }
+	}
+	if Type::parse(&token.text).is_some() { return Ok((&token.text, ParamMode::Borrow)); }
+	Err(CompileError::new(token, format!("unknown type or invalid modifier in {:?}; use a base type optionally followed immediately by `mu` or `tak`", token.text)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamMode { Borrow, MutBorrow, Take }
+
+impl ParamMode {
+	fn mutable_binding(self) -> bool { self == Self::MutBorrow }
+}
+
 #[derive(Clone, Debug)]
-struct Param { name: String, ty: Type, mutable: bool }
+struct Param { name: String, ty: Type, mode: ParamMode, mutable_binding: bool }
 
 #[derive(Clone, Debug)]
 struct Function { name: String, params: Vec<Param>, return_type: Type, body: Vec<Stmt>, line: usize }
@@ -246,7 +264,7 @@ impl Parser {
 				cursor += 1;
 				if tokens.get(cursor).is_some_and(|t| t.text == ":") { cursor += 1; }
 				let Some(type_token) = tokens.get(cursor) else { break; };
-				let base = type_token.text.strip_suffix("mu").unwrap_or(&type_token.text);
+				let base = type_token.text.strip_suffix("tak").or_else(|| type_token.text.strip_suffix("mu")).unwrap_or(&type_token.text);
 				if Type::parse(base).filter(|ty| *ty != Type::Void).is_none() { break; }
 				count += 1; cursor += 1;
 				if tokens.get(cursor).is_some_and(|t| t.text == ",") { cursor += 1; }
@@ -286,9 +304,10 @@ impl Parser {
 			let param = self.identifier()?;
 			self.accept(":");
 			let type_token = self.identifier()?;
-			let (base, suffix_mut) = type_token.text.strip_suffix("mu").map_or((type_token.text.as_str(), false), |s| (s, true));
+			let (base, mode) = parse_parameter_type(&type_token)?;
 			let ty = Type::parse(base).filter(|ty| *ty != Type::Void).ok_or_else(|| CompileError::new(&type_token, format!("invalid parameter type {:?}", type_token.text)))?;
-			params.push(Param { name: param.text, ty, mutable: mutable || suffix_mut });
+			let mode = if mutable && mode == ParamMode::Borrow { ParamMode::MutBorrow } else { mode };
+			params.push(Param { name: param.text, ty, mode, mutable_binding: mutable || mode.mutable_binding() });
 			if self.accept(",") { continue; }
 			if parenthesized && self.current().text != ")" { return Err(CompileError::new(self.current(), "expected ',' or ')' after parameter")); }
 		}
@@ -316,7 +335,7 @@ impl Parser {
 			if Type::parse(base).is_some() && self.peek(2).text == "=" {
 				let name = self.take().text;
 				let type_token = self.take();
-				let base = type_token.text.strip_suffix("mu").unwrap_or(&type_token.text);
+				let base = type_token.text.strip_suffix("tak").or_else(|| type_token.text.strip_suffix("mu")).unwrap_or(&type_token.text);
 				let ty = Type::parse(base).unwrap();
 				if ty == Type::Void { return Err(CompileError::new(&start, "variables cannot have type void")); }
 				self.expect("=")?;
@@ -446,15 +465,34 @@ fn binary_operator(text: &str) -> Option<(BinaryOp, u8)> {
 	})
 }
 
+#[derive(Clone, Debug)]
+enum OwnershipState {
+	Owned,
+	MutableOwned,
+	Borrowed,
+	MutBorrowed,
+	Moved(Token),
+}
+
+#[derive(Clone, Debug)]
+struct VariableInfo {
+	ty: Type,
+	state: OwnershipState,
+}
+
+impl VariableInfo {
+	fn mutable(&self) -> bool { matches!(self.state, OwnershipState::MutableOwned | OwnershipState::MutBorrowed) }
+}
+
 struct Checker {
-	functions: HashMap<String, (Vec<Type>, Type)>,
-	scopes: Vec<HashMap<String, (Type, bool)>>,
+	functions: HashMap<String, (Vec<Param>, Type)>,
+	scopes: Vec<HashMap<String, VariableInfo>>,
 	return_type: Type,
 }
 
 impl Checker {
 	fn new(functions: &[Function]) -> Self {
-		let signatures = functions.iter().map(|f| (f.name.clone(), (f.params.iter().map(|p| p.ty).collect(), f.return_type))).collect();
+		let signatures = functions.iter().map(|f| (f.name.clone(), (f.params.clone(), f.return_type))).collect();
 		Self { functions: signatures, scopes: Vec::new(), return_type: Type::Void }
 	}
 
@@ -466,7 +504,13 @@ impl Checker {
 			self.return_type = function.return_type;
 			self.scopes = vec![HashMap::new()];
 			for param in &function.params {
-				if self.scopes[0].insert(param.name.clone(), (param.ty, param.mutable)).is_some() {
+				let state = match param.mode {
+					ParamMode::Borrow => OwnershipState::Borrowed,
+					ParamMode::MutBorrow => OwnershipState::MutBorrowed,
+					ParamMode::Take if param.mutable_binding => OwnershipState::MutableOwned,
+					ParamMode::Take => OwnershipState::Owned,
+				};
+				if self.scopes[0].insert(param.name.clone(), VariableInfo { ty: param.ty, state }).is_some() {
 					return Err(CompileError { line: function.line, column: 1, message: format!("duplicate parameter {:?}", param.name) });
 				}
 			}
@@ -479,8 +523,73 @@ impl Checker {
 	}
 
 	fn fail(token: &Token, message: impl Into<String>) -> CompileError { CompileError::new(token, message) }
-	fn lookup(&self, name: &str, token: &Token) -> Result<(Type, bool), CompileError> {
-		self.scopes.iter().rev().find_map(|scope| scope.get(name).copied()).ok_or_else(|| Self::fail(token, format!("unknown variable {name:?}")))
+	fn lookup(&self, name: &str, token: &Token) -> Result<VariableInfo, CompileError> {
+		let info = self.scopes.iter().rev().find_map(|scope| scope.get(name)).cloned()
+			.ok_or_else(|| Self::fail(token, format!("unknown variable {name:?}")))?;
+		if let OwnershipState::Moved(move_token) = &info.state {
+			return Err(Self::fail(token, format!("UseAfterMove: variable {name:?} was moved at {}:{} and is used again here", move_token.line, move_token.column)));
+		}
+		Ok(info)
+	}
+
+	fn variable_mut(&mut self, name: &str) -> Option<&mut VariableInfo> {
+		self.scopes.iter_mut().rev().find_map(|scope| scope.get_mut(name))
+	}
+
+	fn consume_name(&mut self, name: &str, token: &Token) -> Result<(), CompileError> {
+		let info = self.lookup(name, token)?;
+		if matches!(info.state, OwnershipState::Borrowed | OwnershipState::MutBorrowed) {
+			return Err(Self::fail(token, format!("cannot move borrowed variable {name:?}; it is owned by the caller")));
+		}
+		if let Some(variable) = self.variable_mut(name) { variable.state = OwnershipState::Moved(token.clone()); }
+		Ok(())
+	}
+
+	fn check_call(&mut self, call_name: &str, args: &mut [Expr], call_token: &Token, allow_void: bool) -> Result<Type, CompileError> {
+		if call_name == "print" { return Err(Self::fail(call_token, "print is a statement, not an expression")); }
+		let (params, return_type) = self.functions.get(call_name).cloned()
+			.ok_or_else(|| Self::fail(call_token, format!("unknown function {call_name:?}")))?;
+		if params.len() != args.len() {
+			return Err(Self::fail(call_token, format!("function {call_name:?} expects {} argument(s)", params.len())));
+		}
+
+		let mut aliases: HashMap<String, Vec<ParamMode>> = HashMap::new();
+		for (arg, param) in args.iter().zip(&params) {
+			if let ExprKind::Name(name) = &arg.kind { aliases.entry(name.clone()).or_default().push(param.mode); }
+		}
+		for (name, modes) in aliases {
+			let has_mut = modes.contains(&ParamMode::MutBorrow);
+			let has_take = modes.contains(&ParamMode::Take);
+			if (has_mut || has_take) && modes.len() > 1 {
+				return Err(Self::fail(call_token, format!("AliasingConflict: variable {name:?} is passed more than once with a mutable borrow or move")));
+			}
+		}
+
+		for (arg, param) in args.iter_mut().zip(params) {
+			let actual = match param.mode {
+				ParamMode::Borrow => self.check_expr(arg, false)?,
+				ParamMode::MutBorrow => {
+					let ExprKind::Name(name) = &arg.kind else {
+						return Err(Self::fail(&arg.token, "mutable borrow requires a mutable variable"));
+					};
+					let info = self.lookup(name, &arg.token)?;
+					if !info.mutable() {
+						return Err(Self::fail(&arg.token, format!("ImmutableBorrowAsMut: cannot mutably borrow immutable variable {name:?}")));
+					}
+					self.check_expr(arg, false)?
+				}
+				ParamMode::Take => {
+					let value_type = self.check_expr(arg, false)?;
+					if let ExprKind::Name(name) = &arg.kind { self.consume_name(name, &arg.token)?; }
+					value_type
+				}
+			};
+			if actual != param.ty {
+				return Err(Self::fail(&arg.token, format!("argument to {call_name:?} must be {:?}, found {actual:?}", param.ty)));
+			}
+		}
+		if return_type == Type::Void && !allow_void { return Err(Self::fail(call_token, "void call cannot be used as a value")); }
+		Ok(return_type)
 	}
 
 	fn check_block(&mut self, statements: &mut [Stmt], new_scope: bool) -> Result<bool, CompileError> {
@@ -500,26 +609,53 @@ impl Checker {
 				if self.scopes.iter().any(|scope| scope.contains_key(name)) { return Err(Self::fail(&stmt.token, format!("variable {name:?} is already declared"))); }
 				let actual = self.check_expr(value, false)?;
 				if actual != *ty { return Err(Self::fail(&stmt.token, format!("cannot initialize {ty:?} with {actual:?}"))); }
-				self.scopes.last_mut().unwrap().insert(name.clone(), (*ty, *mutable)); Ok(false)
+				if *ty == Type::String {
+					if let ExprKind::Name(source) = &value.kind { self.consume_name(source, &value.token)?; }
+				}
+				let state = if *mutable { OwnershipState::MutableOwned } else { OwnershipState::Owned };
+				self.scopes.last_mut().unwrap().insert(name.clone(), VariableInfo { ty: *ty, state }); Ok(false)
 			}
 			StmtKind::Assign { name, value } => {
-				let (ty, mutable) = self.lookup(name, &stmt.token)?;
-				if !mutable { return Err(Self::fail(&stmt.token, format!("cannot assign immutable variable {name:?}; add `mu` to its type"))); }
+				let info = self.lookup(name, &stmt.token)?;
+				if !info.mutable() { return Err(Self::fail(&stmt.token, format!("cannot assign immutable variable {name:?}; add `mu` to its type"))); }
 				let actual = self.check_expr(value, false)?;
-				if actual != ty { return Err(Self::fail(&stmt.token, format!("cannot assign {actual:?} to {ty:?}"))); } Ok(false)
+				if actual != info.ty { return Err(Self::fail(&stmt.token, format!("cannot assign {actual:?} to {:?}", info.ty))); }
+				if info.ty == Type::String {
+					if let ExprKind::Name(source) = &value.kind {
+						if source != name { self.consume_name(source, &value.token)?; }
+					}
+				}
+				Ok(false)
 			}
 			StmtKind::Return(value) => {
 				match value {
 					None if self.return_type != Type::Void => return Err(Self::fail(&stmt.token, format!("expected {:?} return value", self.return_type))),
 					Some(_) if self.return_type == Type::Void => return Err(Self::fail(&stmt.token, "void function cannot return a value")),
-					Some(expr) => { let actual = self.check_expr(expr, false)?; if actual != self.return_type { return Err(Self::fail(&stmt.token, format!("expected {:?}, found {actual:?}", self.return_type))); } }
+					Some(expr) => {
+						let actual = self.check_expr(expr, false)?;
+						if actual != self.return_type { return Err(Self::fail(&stmt.token, format!("expected {:?}, found {actual:?}", self.return_type))); }
+						if self.return_type == Type::String {
+							if let ExprKind::Name(name) = &expr.kind {
+								let info = self.lookup(name, &expr.token)?;
+								if matches!(info.state, OwnershipState::Borrowed | OwnershipState::MutBorrowed) {
+									return Err(Self::fail(&expr.token, format!("cannot return borrowed variable {name:?}; this would outlive its owner")));
+								}
+								self.consume_name(name, &expr.token)?;
+							}
+						}
+					}
 					None => {}
 				} Ok(true)
 			}
 			StmtKind::If { condition, yes, no } => {
 				if self.check_expr(condition, false)? != Type::Bool { return Err(Self::fail(&condition.token, "if condition must be bool")); }
+				let before = self.scopes.clone();
 				let yes_returns = self.check_block(yes, true)?;
+				let after_yes = self.scopes.clone();
+				self.scopes = before.clone();
 				let no_returns = if no.is_empty() { false } else { self.check_block(no, true)? };
+				let after_no = self.scopes.clone();
+				self.scopes = merge_branch_states(before, after_yes, after_no);
 				Ok(yes_returns && no_returns)
 			}
 			StmtKind::While { condition, body, update, update_target } => {
@@ -528,8 +664,9 @@ impl Checker {
 					let ExprKind::Binary(op, left, _) = &condition.kind else { return Err(Self::fail(&condition.token, "for condition must compare a control variable, e.g. `i < 50`")); };
 					if !matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne) { return Err(Self::fail(&condition.token, "invalid for-loop condition")); }
 					let ExprKind::Name(name) = &left.kind else { return Err(Self::fail(&condition.token, "for condition must start with a control variable")); };
-					let (control_type, mutable) = self.lookup(name, &condition.token)?;
-					if !mutable || !control_type.is_numeric() { return Err(Self::fail(&condition.token, "for control variable must be mutable and numeric")); }
+					let control = self.lookup(name, &condition.token)?;
+					let control_type = control.ty;
+					if !control.mutable() || !control_type.is_numeric() { return Err(Self::fail(&condition.token, "for control variable must be mutable and numeric")); }
 					match update {
 						Update::Assign(target, value, token) => {
 							if target != name { return Err(Self::fail(token, format!("for update must assign to {name:?}"))); }
@@ -567,7 +704,7 @@ impl Checker {
 			ExprKind::Bool(_) => Type::Bool,
 			ExprKind::Char(_) => Type::Char,
 			ExprKind::String(value) => { if value.contains('\0') { return Err(Self::fail(&expr.token, "string cannot contain NUL")); } Type::String }
-			ExprKind::Name(name) => self.lookup(name, &expr.token)?.0,
+			ExprKind::Name(name) => self.lookup(name, &expr.token)?.ty,
 			ExprKind::Unary(op, inner) => {
 				if matches!(op, UnaryOp::Neg) {
 					if let ExprKind::Int(value, operand_type) = &mut inner.kind {
@@ -600,17 +737,31 @@ impl Checker {
 					lhs
 				}
 			}
-			ExprKind::Call(name, args) => {
-				if name == "print" { return Err(Self::fail(&expr.token, "print is a statement, not an expression")); }
-				let (params, return_type) = self.functions.get(name).cloned().ok_or_else(|| Self::fail(&expr.token, format!("unknown function {name:?}")))?;
-				if params.len() != args.len() { return Err(Self::fail(&expr.token, format!("function {name:?} expects {} argument(s)", params.len()))); }
-				for (arg, expected) in args.iter_mut().zip(params) { let actual = self.check_expr(arg, false)?; if actual != expected { return Err(Self::fail(&arg.token, format!("argument must be {expected:?}, found {actual:?}"))); } }
-				if return_type == Type::Void && !allow_void { return Err(Self::fail(&expr.token, "void call cannot be used as a value")); }
-				return_type
-			}
+			ExprKind::Call(name, args) => self.check_call(name, args, &expr.token, allow_void)?,
 		};
 		expr.ty = Some(ty); Ok(ty)
 	}
+}
+
+fn merge_branch_states(
+	mut before: Vec<HashMap<String, VariableInfo>>,
+	after_yes: Vec<HashMap<String, VariableInfo>>,
+	after_no: Vec<HashMap<String, VariableInfo>>,
+) -> Vec<HashMap<String, VariableInfo>> {
+	for scope_index in 0..before.len() {
+		let names: Vec<String> = before[scope_index].keys().cloned().collect();
+		for name in names {
+			let yes_state = after_yes.get(scope_index).and_then(|scope| scope.get(&name)).map(|info| &info.state);
+			let no_state = after_no.get(scope_index).and_then(|scope| scope.get(&name)).map(|info| &info.state);
+			let moved = [yes_state, no_state].into_iter().flatten().find_map(|state| {
+				if let OwnershipState::Moved(token) = state { Some(token.clone()) } else { None }
+			});
+			if let Some(token) = moved {
+				if let Some(info) = before[scope_index].get_mut(&name) { info.state = OwnershipState::Moved(token); }
+			}
+		}
+	}
+	before
 }
 
 fn is_constant_zero(expr: &Expr) -> bool {
@@ -622,11 +773,21 @@ fn is_constant_zero(expr: &Expr) -> bool {
 	}
 }
 
-struct CGenerator { needs_concat: bool, helpers: Vec<String> }
+struct CGenerator {
+	needs_concat: bool,
+	helpers: Vec<String>,
+	signatures: HashMap<String, Vec<Param>>,
+	mut_borrow_params: HashSet<String>,
+}
 
 impl CGenerator {
 	fn new(functions: &[Function]) -> Self {
-		let mut generator = Self { needs_concat: false, helpers: Vec::new() };
+		let mut generator = Self {
+			needs_concat: false,
+			helpers: Vec::new(),
+			signatures: functions.iter().map(|f| (f.name.clone(), f.params.clone())).collect(),
+			mut_borrow_params: HashSet::new(),
+		};
 		for function in functions { for statement in &function.body { generator.scan_stmt(statement); } }
 		generator
 	}
@@ -660,7 +821,7 @@ impl CGenerator {
 		}
 	}
 
-	fn generate(&self, functions: &[Function]) -> String {
+	fn generate(&mut self, functions: &[Function]) -> String {
 		let mut out = String::from("#include <stdbool.h>\n#include <stdint.h>\n#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <string.h>\n\n");
 		if self.needs_concat { out.push_str(STRING_HELPER); out.push('\n'); }
 		for helper in &self.helpers { out.push_str(&self.division_helper(helper)); out.push('\n'); }
@@ -671,13 +832,18 @@ impl CGenerator {
 	}
 
 	fn signature(&self, function: &Function) -> String {
-		let params = if function.params.is_empty() { "void".into() } else { function.params.iter().map(|p| c_decl(p.ty, &c_var(&p.name), p.mutable)).collect::<Vec<_>>().join(", ") };
+		let params = if function.params.is_empty() { "void".into() } else { function.params.iter().map(c_param_decl).collect::<Vec<_>>().join(", ") };
 		format!("{} {}({})", function.return_type.c_type(), c_fn(&function.name), params)
 	}
 
-	fn function(&self, function: &Function) -> String {
+	fn function(&mut self, function: &Function) -> String {
+		self.mut_borrow_params = function.params.iter()
+			.filter(|param| param.mode == ParamMode::MutBorrow)
+			.map(|param| param.name.clone())
+			.collect();
 		let mut lines = vec![format!("{} {{", self.signature(function))];
 		self.block(&function.body, 1, &mut lines);
+		self.mut_borrow_params.clear();
 		lines.push("}".into()); lines.join("\n")
 	}
 
@@ -686,7 +852,7 @@ impl CGenerator {
 		for stmt in statements {
 			match &stmt.kind {
 				StmtKind::Let { name, ty, mutable, value } => lines.push(format!("{indent}{} = {};", c_decl(*ty, &c_var(name), *mutable), self.expr(value))),
-				StmtKind::Assign { name, value } => lines.push(format!("{indent}{} = {};", c_var(name), self.expr(value))),
+				StmtKind::Assign { name, value } => lines.push(format!("{indent}{} = {};", self.name_ref(name), self.expr(value))),
 				StmtKind::Return(value) => lines.push(match value { Some(e) => format!("{indent}return {};", self.expr(e)), None => format!("{indent}return;") }),
 				StmtKind::Call(expr) => {
 					if let ExprKind::Call(name, args) = &expr.kind {
@@ -703,7 +869,7 @@ impl CGenerator {
 					lines.push(format!("{indent}while ({}) {{", self.expr(condition))); self.block(body, depth + 1, lines);
 					if let (Some(update), Some(target)) = (update, update_target) {
 						let next = match update { Update::Assign(_, expr, _) | Update::Value(expr) => self.expr(expr) };
-						lines.push(format!("{}{} = {next};", "    ".repeat(depth + 1), c_var(target)));
+						lines.push(format!("{}{} = {next};", "    ".repeat(depth + 1), self.name_ref(target)));
 					}
 					lines.push(format!("{indent}}}"));
 				}
@@ -739,7 +905,7 @@ impl CGenerator {
 				literal
 			}
 			ExprKind::Bool(value) => value.to_string(), ExprKind::Char(value) => value.to_string(),
-			ExprKind::String(value) => c_string(value), ExprKind::Name(name) => c_var(name),
+			ExprKind::String(value) => c_string(value), ExprKind::Name(name) => self.name_ref(name),
 			ExprKind::Unary(op, inner) => format!("({}{})", if matches!(op, UnaryOp::Neg) { "-" } else { "!" }, self.expr(inner)),
 			ExprKind::Binary(op, left, right) => {
 				let lhs = self.expr(left); let rhs = self.expr(right);
@@ -750,8 +916,21 @@ impl CGenerator {
 				}
 				format!("({lhs} {} {rhs})", c_operator(*op))
 			}
-			ExprKind::Call(name, args) => format!("{}({})", c_fn(name), args.iter().map(|arg| self.expr(arg)).collect::<Vec<_>>().join(", ")),
+			ExprKind::Call(name, args) => {
+				let params = self.signatures.get(name);
+				let rendered = args.iter().enumerate().map(|(index, arg)| {
+					let value = self.expr(arg);
+					if params.and_then(|items| items.get(index)).is_some_and(|param| param.mode == ParamMode::MutBorrow) {
+						if let ExprKind::Name(variable) = &arg.kind { format!("&{}", self.name_ref(variable)) } else { value }
+					} else { value }
+				}).collect::<Vec<_>>().join(", ");
+				format!("{}({rendered})", c_fn(name))
+			}
 		}
+	}
+
+	fn name_ref(&self, name: &str) -> String {
+		if self.mut_borrow_params.contains(name) { format!("(*{})", c_var(name)) } else { c_var(name) }
 	}
 
 	fn division_helper(&self, key: &str) -> String {
@@ -784,6 +963,15 @@ fn c_var(name: &str) -> String { format!("eg_var_{name}") }
 fn c_decl(ty: Type, name: &str, mutable: bool) -> String {
 	if ty == Type::String { format!("const char *{} {name}", if mutable { "" } else { "const" }) }
 	else { format!("{}{} {name}", if mutable { "" } else { "const " }, ty.c_type()) }
+}
+
+fn c_param_decl(param: &Param) -> String {
+	if param.mode == ParamMode::MutBorrow {
+		let pointer_type = if param.ty == Type::String { "const char **".to_string() } else { format!("{} *", param.ty.c_type()) };
+		format!("{pointer_type}{}", c_var(&param.name))
+	} else {
+		c_decl(param.ty, &c_var(&param.name), param.mutable_binding)
+	}
 }
 
 fn c_int_literal(value: i128, ty: Type) -> String {
@@ -822,43 +1010,58 @@ static const char *eg_internal_string_concat(const char *left, const char *right
     return result;
 }"#;
 
-fn compile(source: &str) -> Result<String, CompileError> {
+fn parse_and_check(source: &str) -> Result<Vec<Function>, CompileError> {
 	let mut functions = Parser::new(source)?.parse()?;
 	let mut names = HashMap::new();
 	for function in &functions {
 		if names.insert(function.name.clone(), ()).is_some() { return Err(CompileError { line: function.line, column: 1, message: format!("duplicate function {:?}", function.name) }); }
 	}
 	let mut checker = Checker::new(&functions); checker.check(&mut functions)?;
-	let generator = CGenerator::new(&functions);
+	Ok(functions)
+}
+
+fn check_source(source: &str) -> Result<(), CompileError> {
+	parse_and_check(source).map(|_| ())
+}
+
+fn compile(source: &str) -> Result<String, CompileError> {
+	let functions = parse_and_check(source)?;
+	let mut generator = CGenerator::new(&functions);
 	Ok(generator.generate(&functions))
 }
 
-struct Options { source: PathBuf, output: Option<PathBuf>, run: bool, emit_c_only: bool }
+struct Options { source: PathBuf, output: Option<PathBuf>, run: bool, emit_c_only: bool, check_only: bool }
 
 fn usage() -> &'static str {
-	"Usage: easygold <source.eg> [-o <executable>] [--run] [--emit-c-only]\n\nCompiles EasyGold to a sibling .c file, then calls GCC."
+	"Usage: easygold <source.eg> [-o <executable>] [--run] [--emit-c-only] [--check]\n\nCompiles EasyGold to a sibling .c file, then calls GCC. --check runs parsing, type, ownership, and borrow checks only."
 }
 
 fn options() -> Result<Options, String> {
 	let mut args = env::args().skip(1);
-	let mut source = None; let mut output = None; let mut run = false; let mut emit_c_only = false;
+	let mut source = None; let mut output = None; let mut run = false; let mut emit_c_only = false; let mut check_only = false;
 	while let Some(arg) = args.next() {
 		match arg.as_str() {
 			"-h" | "--help" => { println!("{}", usage()); process::exit(0); }
 			"--run" => run = true,
 			"--emit-c-only" => emit_c_only = true,
+			"--check" | "check" => check_only = true,
 			"-o" | "--output" => output = Some(PathBuf::from(args.next().ok_or("expected path after -o")?)),
 			_ if arg.starts_with('-') => return Err(format!("unknown option {arg:?}\n{}", usage())),
 			_ if source.is_none() => source = Some(PathBuf::from(arg)),
 			_ => return Err(format!("unexpected argument {arg:?}\n{}", usage())),
 		}
 	}
-	Ok(Options { source: source.ok_or_else(|| usage().to_string())?, output, run, emit_c_only })
+	Ok(Options { source: source.ok_or_else(|| usage().to_string())?, output, run, emit_c_only, check_only })
 }
 
 fn run() -> Result<i32, String> {
 	let options = options()?;
 	let source = fs::read_to_string(&options.source).map_err(|e| format!("{}: {e}", options.source.display()))?;
+	if options.check_only {
+		check_source(&source).map_err(|e| format!("{}:{e}", options.source.display()))?;
+		println!("Checked {} (syntax, types, ownership, and borrows are valid)", options.source.display());
+		return Ok(0);
+	}
 	let c_source = compile(&source).map_err(|e| format!("{}:{e}", options.source.display()))?;
 	let c_path = options.source.with_extension("c");
 	fs::write(&c_path, c_source).map_err(|e| format!("{}: {e}", c_path.display()))?;
@@ -946,5 +1149,86 @@ fn main -> i32 {
 		let source = "fn main -> i32 { ratio f32 = 1.0f32; print ratio; return 0; }";
 		let c = compile(source).expect("source should compile");
 		assert!(c.contains("= 1.0f;"));
+	}
+
+	#[test]
+	fn ownership_example_passes_and_mutable_borrow_reaches_caller() {
+		let source = r#"
+fn read_str s string -> void { print s; }
+fn append_ex s stringmu -> void { s = s + "!"; }
+fn take_str s stringtak -> void { print s; }
+fn main -> i32 {
+    msg stringmu = "Hello EasyGold";
+    read_str msg;
+    append_ex msg;
+    print msg;
+    take_str msg;
+    return 0;
+}
+"#;
+		check_source(source).expect("valid borrow/move example should pass");
+		let c = compile(source).expect("valid example should generate C");
+		assert!(c.contains("const char **eg_var_s"));
+		assert!(c.contains("eg_fn_append_ex(&eg_var_msg)"));
+		if Command::new("gcc").arg("--version").output().is_err() { return; }
+		let dir = env::temp_dir().join(format!("easygold-owner-{}", process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let c_path = dir.join("owner.c"); let executable = dir.join("owner");
+		fs::write(&c_path, c).unwrap();
+		let build = Command::new("gcc").args(["-std=c11", "-Wall", "-Wextra", "-Werror"]).arg(&c_path).arg("-o").arg(&executable).output().unwrap();
+		assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+		let output = Command::new(&executable).output().unwrap();
+		assert!(output.status.success());
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "Hello EasyGold\nHello EasyGold!\nHello EasyGold!\n");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn reports_use_after_move_with_both_locations() {
+		let source = "fn take s stringtak -> void {} fn main -> i32 { value stringmu = \"x\"; take value; print value; return 0; }";
+		let error = check_source(source).unwrap_err();
+		assert!(error.message.contains("UseAfterMove"), "{error}");
+		assert!(error.message.contains("moved at"), "{error}");
+		assert!(error.message.contains("used again here"), "{error}");
+	}
+
+	#[test]
+	fn rejects_mutable_borrow_of_immutable_binding() {
+		let source = "fn edit s stringmu -> void {} fn main -> i32 { value string = \"x\"; edit value; return 0; }";
+		assert!(check_source(source).unwrap_err().message.contains("ImmutableBorrowAsMut"));
+	}
+
+	#[test]
+	fn rejects_aliasing_mutable_borrows_and_move_aliases() {
+		let mutable_alias = "fn pair a stringmu b stringmu -> void {} fn main -> i32 { value stringmu = \"x\"; pair value value; return 0; }";
+		assert!(check_source(mutable_alias).unwrap_err().message.contains("AliasingConflict"));
+		let move_alias = "fn pair a stringtak b string -> void {} fn main -> i32 { value stringmu = \"x\"; pair value value; return 0; }";
+		assert!(check_source(move_alias).unwrap_err().message.contains("AliasingConflict"));
+	}
+
+	#[test]
+	fn rejects_returning_a_borrowed_string() {
+		let source = "fn identity value string -> string { return value; } fn main -> i32 { return 0; }";
+		assert!(check_source(source).unwrap_err().message.contains("cannot return borrowed variable"));
+	}
+
+	#[test]
+	fn moving_a_string_to_a_new_owner_invalidates_the_source() {
+		let source = "fn main -> i32 { first stringmu = \"x\"; second string = first; print first; return 0; }";
+		assert!(check_source(source).unwrap_err().message.contains("UseAfterMove"));
+	}
+
+	#[test]
+	fn explicit_take_consumes_even_a_copy_scalar() {
+		let source = "fn consume value i32tak -> void {} fn main -> i32 { number i32mu = 1; consume number; print number; return 0; }";
+		assert!(check_source(source).unwrap_err().message.contains("UseAfterMove"));
+	}
+
+	#[test]
+	fn mutable_borrow_supports_scalar_updates() {
+		let source = "fn increment value i32mu -> void { value = value + 1; } fn main -> i32 { number i32mu = 4; increment number; print number; return 0; }";
+		let c = compile(source).expect("mutable scalar borrow should compile");
+		assert!(c.contains("int32_t *eg_var_value"));
+		assert!(c.contains("eg_fn_increment(&eg_var_number)"));
 	}
 }
