@@ -1,0 +1,9 @@
+[package]
+name = "easygold-compiler"
+version = "0.1.0"
+edition = "2024"
+description = "EasyGold-to-C compiler written in Rust"
+
+[[bin]]
+name = "easygold"
+path = "src/main.rs"
