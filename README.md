@@ -103,6 +103,24 @@ print greeting;
 
 `char` currently supports one ASCII character. `string` supports literals, function arguments and returns, concatenation, equality comparison, and printing.
 
+### Arrays
+
+Fixed-size arrays use the element type followed by `[]`; the literal determines the length. Add `mu` to the element type for a mutable array:
+
+```text
+fn main -> i32 {
+    values i32[] = [10, 20, 30];
+    numbers i32mu[] = [1, 2, 3];
+
+    print values[1];
+    numbers[1] = 42;
+    print numbers[1];
+    return 0;
+}
+```
+
+The checker verifies that elements have one supported scalar type, rejects constant out-of-range indices, and generated C checks dynamic indices at runtime before reading or writing. The first implementation supports numeric, `bool`, and `char` elements; arrays cannot yet be passed to or returned from functions.
+
 ### Ownership and borrowing
 
 Function parameter types describe how a value is passed:
@@ -163,7 +181,7 @@ The checker reports use-after-move, immutable-to-mutable borrow errors, and alia
 
 ## Current limitations
 
-- `struct` and `array` are not implemented.
+- `struct` is not implemented. Arrays are fixed-size local variables with the limitations described above.
 - The borrow checker has no explicit lifetime syntax and only performs the rules documented above; it is not full Rust ownership analysis.
 - Type inference, closures, modules, and advanced input parsing are not implemented.
 - String input is whitespace-delimited and limited to 1023 bytes.

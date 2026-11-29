@@ -116,7 +116,7 @@ struct Expr { kind: ExprKind, token: Token, ty: Option<Type> }
 enum ExprKind {
 	Int(i128, Type), Float(f64, Type), Bool(bool), Char(u8), String(String), Name(String),
 	Unary(UnaryOp, Box<Expr>), Binary(BinaryOp, Box<Expr>, Box<Expr>),
-	Call(String, Vec<Expr>),
+	Call(String, Vec<Expr>), Array(Vec<Expr>), Index(Box<Expr>, Box<Expr>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -133,8 +133,8 @@ struct Stmt { kind: StmtKind, token: Token }
 
 #[derive(Clone, Debug)]
 enum StmtKind {
-	Let { name: String, ty: Type, mutable: bool, value: Expr },
-	Assign { name: String, value: Expr }, Return(Option<Expr>),
+	Let { name: String, ty: Type, mutable: bool, array_len: Option<usize>, value: Expr },
+	Assign { name: String, value: Expr }, AssignIndex { name: String, index: Expr, value: Expr }, Return(Option<Expr>),
 	If { condition: Expr, yes: Vec<Stmt>, no: Vec<Stmt> },
 	While { condition: Expr, body: Vec<Stmt>, update: Option<Update>, update_target: Option<String> },
 	Call(Expr),
@@ -208,7 +208,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
 			let two = bytes.get(i..i + 2).unwrap_or_default();
 			if [b"->".as_slice(), b"==", b"!=", b"<=", b">=", b"&&", b"||"].contains(&two) {
 				i += 2; column += 2;
-			} else if b"{}(),;:+-*/%<>=!&".contains(&b) {
+			} else if b"{}[](),;:+-*/%<>=!&".contains(&b) {
 				i += 1; column += 1;
 			} else {
 				let character = source[i..].chars().next().unwrap();
@@ -336,6 +336,23 @@ impl Parser {
 		if is_identifier(&start.text) {
 			let type_text = self.peek(1).text.clone();
 			let (base, mutable) = type_text.strip_suffix("mu").map_or((type_text.as_str(), false), |s| (s, true));
+			if Type::parse(base).is_some() && self.peek(2).text == "[" && self.peek(3).text == "]" && self.peek(4).text == "=" {
+				let name = self.take().text;
+				let type_token = self.take();
+				let element_type = Type::parse(type_token.text.strip_suffix("mu").unwrap_or(&type_token.text)).unwrap();
+				if matches!(element_type, Type::String | Type::Void) {
+					return Err(CompileError::new(&type_token, "arrays currently support only Copy scalar element types"));
+				}
+				self.expect("[")?;
+				self.expect("]")?;
+				self.expect("=")?;
+				let value = self.expression(1)?;
+				self.expect(";")?;
+				let ExprKind::Array(ref elements) = value.kind else {
+					return Err(CompileError::new(&value.token, "array declaration requires an array literal such as `[1, 2, 3]`"));
+				};
+				return Ok(Stmt { kind: StmtKind::Let { name, ty: element_type, mutable, array_len: Some(elements.len()), value }, token: start });
+			}
 			if Type::parse(base).is_some() && self.peek(2).text == "=" {
 				let name = self.take().text;
 				let type_token = self.take();
@@ -345,7 +362,19 @@ impl Parser {
 				self.expect("=")?;
 				let value = self.expression(1)?;
 				self.expect(";")?;
-				return Ok(Stmt { kind: StmtKind::Let { name, ty, mutable, value }, token: start });
+				return Ok(Stmt { kind: StmtKind::Let { name, ty, mutable, array_len: None, value }, token: start });
+			}
+			if self.peek(1).text == "[" {
+				let name = self.take().text;
+				self.expect("[")?;
+				let index = self.expression(1)?;
+				self.expect("]")?;
+				if self.accept("=") {
+					let value = self.expression(1)?;
+					self.expect(";")?;
+					return Ok(Stmt { kind: StmtKind::AssignIndex { name, index, value }, token: start });
+				}
+				return Err(CompileError::new(&start, "an indexed expression is only allowed in an assignment or another expression"));
 			}
 			if self.peek(1).text == "=" {
 				let name = self.take().text; self.take();
@@ -388,6 +417,13 @@ impl Parser {
 	fn expression(&mut self, min_precedence: u8) -> Result<Expr, CompileError> {
 		let mut left = self.prefix()?;
 		loop {
+			if self.accept("[") {
+				let token = left.token.clone();
+				let index = self.expression(1)?;
+				self.expect("]")?;
+				left = Expr { kind: ExprKind::Index(Box::new(left), Box::new(index)), token, ty: None };
+				continue;
+			}
 			let Some((op, precedence)) = binary_operator(&self.current().text) else { break; };
 			if precedence < min_precedence { break; }
 			let token = self.take();
@@ -406,6 +442,18 @@ impl Parser {
 			let name = self.identifier()?;
 			let value = Expr { kind: ExprKind::Name(name.text.clone()), token: name, ty: None };
 			return Ok(Expr { kind: ExprKind::Unary(UnaryOp::MutBorrow, Box::new(value)), token, ty: None });
+		}
+		if self.accept("[") {
+			let mut elements = Vec::new();
+			if self.current().text != "]" {
+				loop {
+					elements.push(self.expression(1)?);
+					if !self.accept(",") { break; }
+					if self.current().text == "]" { break; }
+				}
+			}
+			self.expect("]")?;
+			return Ok(Expr { kind: ExprKind::Array(elements), token, ty: None });
 		}
 		if self.accept("(") { let expr = self.expression(1)?; self.expect(")")?; return Ok(expr); }
 		if token.text == "true" || token.text == "false" { self.take(); return Ok(Expr { kind: ExprKind::Bool(token.text == "true"), token, ty: None }); }
@@ -488,6 +536,7 @@ enum OwnershipState {
 struct VariableInfo {
 	ty: Type,
 	state: OwnershipState,
+	array_len: Option<usize>,
 }
 
 impl VariableInfo {
@@ -522,7 +571,7 @@ impl Checker {
 					ParamMode::Take if param.mutable_binding => OwnershipState::MutableOwned,
 					ParamMode::Take => OwnershipState::Owned,
 				};
-				if self.scopes[0].insert(param.name.clone(), VariableInfo { ty: param.ty, state }).is_some() {
+				if self.scopes[0].insert(param.name.clone(), VariableInfo { ty: param.ty, state, array_len: None }).is_some() {
 					return Err(CompileError { line: function.line, column: 1, message: format!("duplicate parameter {:?}", param.name) });
 				}
 			}
@@ -579,6 +628,7 @@ impl Checker {
 		}
 
 		for (arg, param) in args.iter_mut().zip(params) {
+			if matches!(arg.kind, ExprKind::Array(_)) { return Err(Self::fail(&arg.token, "arrays cannot be passed to functions yet")); }
 			let actual = match param.mode {
 				ParamMode::Borrow => self.check_expr(arg, false)?,
 				ParamMode::MutBorrow => {
@@ -618,19 +668,27 @@ impl Checker {
 
 	fn check_stmt(&mut self, stmt: &mut Stmt) -> Result<bool, CompileError> {
 		match &mut stmt.kind {
-			StmtKind::Let { name, ty, mutable, value } => {
+			StmtKind::Let { name, ty, mutable, array_len, value } => {
 				if self.scopes.iter().any(|scope| scope.contains_key(name)) { return Err(Self::fail(&stmt.token, format!("variable {name:?} is already declared"))); }
 				let actual = self.check_expr(value, false)?;
-				if actual != *ty { return Err(Self::fail(&stmt.token, format!("cannot initialize {ty:?} with {actual:?}"))); }
-				if *ty == Type::String {
-					if let ExprKind::Name(source) = &value.kind { self.consume_name(source, &value.token)?; }
+				if let Some(expected_len) = array_len {
+					let ExprKind::Array(elements) = &value.kind else { return Err(Self::fail(&stmt.token, "array declaration requires an array literal")); };
+					if elements.len() != *expected_len { return Err(Self::fail(&stmt.token, "array literal length mismatch")); }
+					if actual != *ty { return Err(Self::fail(&stmt.token, format!("array elements must have type {ty:?}, found {actual:?}"))); }
+				} else {
+					if matches!(value.kind, ExprKind::Array(_)) { return Err(Self::fail(&stmt.token, "array literal requires an array type such as `i32[]`")); }
+					if actual != *ty { return Err(Self::fail(&stmt.token, format!("cannot initialize {ty:?} with {actual:?}"))); }
+					if *ty == Type::String {
+						if let ExprKind::Name(source) = &value.kind { self.consume_name(source, &value.token)?; }
+					}
 				}
 				let state = if *mutable { OwnershipState::MutableOwned } else { OwnershipState::Owned };
-				self.scopes.last_mut().unwrap().insert(name.clone(), VariableInfo { ty: *ty, state }); Ok(false)
+				self.scopes.last_mut().unwrap().insert(name.clone(), VariableInfo { ty: *ty, state, array_len: *array_len }); Ok(false)
 			}
 			StmtKind::Assign { name, value } => {
 				let info = self.lookup(name, &stmt.token)?;
 				if !info.mutable() { return Err(Self::fail(&stmt.token, format!("cannot assign immutable variable {name:?}; add `mu` to its type"))); }
+				if matches!(value.kind, ExprKind::Array(_)) { return Err(Self::fail(&value.token, "array literals can only initialize array variables")); }
 				let actual = self.check_expr(value, false)?;
 				if actual != info.ty { return Err(Self::fail(&stmt.token, format!("cannot assign {actual:?} to {:?}", info.ty))); }
 				if info.ty == Type::String {
@@ -640,11 +698,21 @@ impl Checker {
 				}
 				Ok(false)
 			}
+			StmtKind::AssignIndex { name, index, value } => {
+				let info = self.lookup(name, &stmt.token)?;
+				let Some(length) = info.array_len else { return Err(Self::fail(&stmt.token, format!("{name:?} is not an array"))); };
+				if !info.mutable() { return Err(Self::fail(&stmt.token, format!("cannot modify an element of immutable array {name:?}; declare it with `mu`"))); }
+				self.check_array_index(index, length)?;
+				let actual = self.check_expr(value, false)?;
+				if actual != info.ty { return Err(Self::fail(&stmt.token, format!("array element has type {:?}, found {actual:?}", info.ty))); }
+				Ok(false)
+			}
 			StmtKind::Return(value) => {
 				match value {
 					None if self.return_type != Type::Void => return Err(Self::fail(&stmt.token, format!("expected {:?} return value", self.return_type))),
 					Some(_) if self.return_type == Type::Void => return Err(Self::fail(&stmt.token, "void function cannot return a value")),
 					Some(expr) => {
+						if matches!(expr.kind, ExprKind::Array(_)) { return Err(Self::fail(&expr.token, "arrays cannot be returned yet")); }
 						let actual = self.check_expr(expr, false)?;
 						if actual != self.return_type { return Err(Self::fail(&stmt.token, format!("expected {:?}, found {actual:?}", self.return_type))); }
 						if self.return_type == Type::String {
@@ -686,7 +754,11 @@ impl Checker {
 						let actual = self.check_expr(value, false)?;
 						if actual != control_type { return Err(Self::fail(token, format!("for update must produce {control_type:?}"))); }
 						}
-						Update::Value(value) => { let actual = self.check_expr(value, false)?; if actual != control_type { return Err(Self::fail(&value.token, format!("for update must produce {control_type:?}, found {actual:?}"))); } }
+						Update::Value(value) => {
+							if matches!(value.kind, ExprKind::Array(_)) { return Err(Self::fail(&value.token, "array literals cannot be used as loop updates")); }
+							let actual = self.check_expr(value, false)?;
+							if actual != control_type { return Err(Self::fail(&value.token, format!("for update must produce {control_type:?}, found {actual:?}"))); }
+						}
 					}
 					*update_target = Some(name.clone());
 				}
@@ -716,6 +788,7 @@ impl Checker {
 					}
 					if name == "print" {
 						if args.len() != 1 { return Err(Self::fail(&expr.token, "print expects one value")); }
+						if matches!(args[0].kind, ExprKind::Array(_)) { return Err(Self::fail(&args[0].token, "arrays cannot be printed directly; print an indexed element")); }
 						let ty = self.check_expr(&mut args[0], false)?;
 						if !ty.is_numeric() && !matches!(ty, Type::Bool | Type::Char | Type::String) { return Err(Self::fail(&expr.token, "print does not support this type")); }
 						expr.ty = Some(Type::Void); return Ok(false);
@@ -724,6 +797,17 @@ impl Checker {
 				self.check_expr(expr, true)?; Ok(false)
 			}
 		}
+	}
+
+	fn check_array_index(&mut self, index: &mut Expr, length: usize) -> Result<(), CompileError> {
+		let index_type = self.check_expr(index, false)?;
+		if !index_type.is_integer() { return Err(Self::fail(&index.token, "array index must be an integer")); }
+		if let Some(value) = constant_integer(index) {
+			if value < 0 || value as u128 >= length as u128 {
+				return Err(Self::fail(&index.token, format!("array index {value} is outside valid range 0..{length}")));
+			}
+		}
+		Ok(())
 	}
 
 	fn check_expr(&mut self, expr: &mut Expr, allow_void: bool) -> Result<Type, CompileError> {
@@ -737,8 +821,34 @@ impl Checker {
 			ExprKind::Bool(_) => Type::Bool,
 			ExprKind::Char(_) => Type::Char,
 			ExprKind::String(value) => { if value.contains('\0') { return Err(Self::fail(&expr.token, "string cannot contain NUL")); } Type::String }
-			ExprKind::Name(name) => self.lookup(name, &expr.token)?.ty,
+			ExprKind::Name(name) => {
+				let info = self.lookup(name, &expr.token)?;
+				if info.array_len.is_some() { return Err(Self::fail(&expr.token, format!("array {name:?} must be indexed before use"))); }
+				info.ty
+			}
+			ExprKind::Array(elements) => {
+				let Some(first) = elements.first_mut() else { return Err(Self::fail(&expr.token, "cannot infer the element type of an empty array")); };
+				if matches!(first.kind, ExprKind::Array(_)) { return Err(Self::fail(&first.token, "nested arrays are not supported")); }
+				let element_type = self.check_expr(first, false)?;
+				if !element_type.is_numeric() && !matches!(element_type, Type::Bool | Type::Char) {
+					return Err(Self::fail(&first.token, "arrays currently support only Copy scalar element types"));
+				}
+				for element in elements.iter_mut().skip(1) {
+					if matches!(element.kind, ExprKind::Array(_)) { return Err(Self::fail(&element.token, "nested arrays are not supported")); }
+					let actual = self.check_expr(element, false)?;
+					if actual != element_type { return Err(Self::fail(&element.token, format!("array element type mismatch: expected {element_type:?}, found {actual:?}"))); }
+				}
+				element_type
+			}
+			ExprKind::Index(array, index) => {
+				let ExprKind::Name(name) = &array.kind else { return Err(Self::fail(&array.token, "only named arrays can be indexed")); };
+				let info = self.lookup(name, &array.token)?;
+				let Some(length) = info.array_len else { return Err(Self::fail(&array.token, format!("{name:?} is not an array"))); };
+				self.check_array_index(index, length)?;
+				info.ty
+			}
 			ExprKind::Unary(op, inner) => {
+				if matches!(inner.kind, ExprKind::Array(_)) { return Err(Self::fail(&inner.token, "array literals can only initialize array variables")); }
 				if matches!(op, UnaryOp::Neg) {
 					if let ExprKind::Int(value, operand_type) = &mut inner.kind {
 						if operand_type.is_signed() && -*value >= operand_type.int_limits().unwrap().0 { *value = -*value; *operand_type }
@@ -756,6 +866,9 @@ impl Checker {
 				}
 			}
 			ExprKind::Binary(op, left, right) => {
+				if matches!(left.kind, ExprKind::Array(_)) || matches!(right.kind, ExprKind::Array(_)) {
+					return Err(Self::fail(&expr.token, "array literals can only initialize array variables"));
+				}
 				let lhs = self.check_expr(left, false)?; let rhs = self.check_expr(right, false)?;
 				if *op == BinaryOp::Add && lhs == Type::String && rhs == Type::String { Type::String }
 				else if matches!(op, BinaryOp::Or | BinaryOp::And) {
@@ -808,28 +921,57 @@ fn is_constant_zero(expr: &Expr) -> bool {
 	}
 }
 
+fn constant_integer(expr: &Expr) -> Option<i128> {
+	match &expr.kind {
+		ExprKind::Int(value, _) => Some(*value),
+		ExprKind::Unary(UnaryOp::Neg, inner) => constant_integer(inner)?.checked_neg(),
+		_ => None,
+	}
+}
+
 struct CGenerator {
 	needs_concat: bool,
+	needs_bounds_check: bool,
 	helpers: Vec<String>,
 	signatures: HashMap<String, Vec<Param>>,
 	mut_borrow_params: HashSet<String>,
+	array_lengths: HashMap<(String, String), usize>,
+	current_function: String,
 }
 
 impl CGenerator {
 	fn new(functions: &[Function]) -> Self {
 		let mut generator = Self {
 			needs_concat: false,
+			needs_bounds_check: false,
 			helpers: Vec::new(),
 			signatures: functions.iter().map(|f| (f.name.clone(), f.params.clone())).collect(),
 			mut_borrow_params: HashSet::new(),
+			array_lengths: HashMap::new(),
+			current_function: String::new(),
 		};
-		for function in functions { for statement in &function.body { generator.scan_stmt(statement); } }
+		for function in functions {
+			generator.current_function.clone_from(&function.name);
+			for statement in &function.body { generator.scan_stmt(statement); }
+		}
 		generator
 	}
 
 	fn scan_stmt(&mut self, stmt: &Stmt) {
 		match &stmt.kind {
-			StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => self.scan_expr(value),
+			StmtKind::Let { name, array_len, value, .. } => {
+				if let Some(length) = array_len {
+					self.needs_bounds_check = true;
+					self.array_lengths.insert((self.current_function.clone(), name.clone()), *length);
+				}
+				self.scan_expr(value);
+			}
+			StmtKind::Assign { value, .. } => self.scan_expr(value),
+			StmtKind::AssignIndex { name, index, value } => {
+				self.needs_bounds_check = true;
+				self.array_lengths.entry((self.current_function.clone(), name.clone())).or_insert(0);
+				self.scan_expr(index); self.scan_expr(value);
+			}
 			StmtKind::Return(value) => if let Some(value) = value { self.scan_expr(value); },
 			StmtKind::Call(expr) => self.scan_expr(expr),
 			StmtKind::If { condition, yes, no } => { self.scan_expr(condition); for s in yes.iter().chain(no) { self.scan_stmt(s); } },
@@ -852,6 +994,8 @@ impl CGenerator {
 			}
 			ExprKind::Unary(_, inner) => self.scan_expr(inner),
 			ExprKind::Call(_, args) => for arg in args { self.scan_expr(arg); },
+			ExprKind::Array(elements) => for element in elements { self.scan_expr(element); },
+			ExprKind::Index(array, index) => { self.needs_bounds_check = true; self.scan_expr(array); self.scan_expr(index); },
 			_ => {}
 		}
 	}
@@ -859,6 +1003,7 @@ impl CGenerator {
 	fn generate(&mut self, functions: &[Function]) -> String {
 		let mut out = String::from("#include <stdbool.h>\n#include <stdint.h>\n#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <string.h>\n\n");
 		if self.needs_concat { out.push_str(STRING_HELPER); out.push('\n'); }
+		if self.needs_bounds_check { out.push_str(ARRAY_BOUNDS_HELPER); out.push('\n'); }
 		for helper in &self.helpers { out.push_str(&self.division_helper(helper)); out.push('\n'); }
 		for function in functions { let _ = writeln!(out, "{};", self.signature(function)); }
 		out.push('\n');
@@ -872,6 +1017,7 @@ impl CGenerator {
 	}
 
 	fn function(&mut self, function: &Function) -> String {
+		self.current_function.clone_from(&function.name);
 		self.mut_borrow_params = function.params.iter()
 			.filter(|param| param.mode == ParamMode::MutBorrow)
 			.map(|param| param.name.clone())
@@ -886,8 +1032,21 @@ impl CGenerator {
 		let indent = "    ".repeat(depth);
 		for stmt in statements {
 			match &stmt.kind {
-				StmtKind::Let { name, ty, mutable, value } => lines.push(format!("{indent}{} = {};", c_decl(*ty, &c_var(name), *mutable), self.expr(value))),
+				StmtKind::Let { name, ty, mutable, array_len, value } => {
+					if let Some(length) = array_len {
+						let ExprKind::Array(elements) = &value.kind else { unreachable!("array declarations are validated before code generation") };
+					let qualifiers = if *mutable { "" } else { "const " };
+					let initializers = elements.iter().map(|element| self.expr(element)).collect::<Vec<_>>().join(", ");
+					lines.push(format!("{indent}{qualifiers}{} {}[{length}] = {{{initializers}}};", ty.c_type(), c_var(name)));
+					} else {
+						lines.push(format!("{indent}{} = {};", c_decl(*ty, &c_var(name), *mutable), self.expr(value)));
+					}
+				}
 				StmtKind::Assign { name, value } => lines.push(format!("{indent}{} = {};", self.name_ref(name), self.expr(value))),
+				StmtKind::AssignIndex { name, index, value } => {
+					let length = self.array_lengths.get(&(self.current_function.clone(), name.clone())).copied().unwrap_or(0);
+					lines.push(format!("{indent}{}[eg_internal_array_index((uintmax_t)({}), {length})] = {};", c_var(name), self.expr(index), self.expr(value)));
+				}
 				StmtKind::Return(value) => lines.push(match value { Some(e) => format!("{indent}return {};", self.expr(e)), None => format!("{indent}return;") }),
 				StmtKind::Call(expr) => {
 					if let ExprKind::Call(name, args) = &expr.kind {
@@ -982,6 +1141,12 @@ impl CGenerator {
 				}
 				format!("({lhs} {} {rhs})", c_operator(*op))
 			}
+			ExprKind::Array(elements) => format!("{{{}}}", elements.iter().map(|element| self.expr(element)).collect::<Vec<_>>().join(", ")),
+			ExprKind::Index(array, index) => {
+				let ExprKind::Name(name) = &array.kind else { unreachable!("array base is validated before C generation") };
+				let length = self.array_lengths.get(&(self.current_function.clone(), name.clone())).copied().unwrap_or(0);
+				format!("{}[eg_internal_array_index((uintmax_t)({}), {length})]", c_var(name), self.expr(index))
+			}
 			ExprKind::Call(name, args) => {
 				let params = self.signatures.get(name);
 				let rendered = args.iter().enumerate().map(|(index, arg)| {
@@ -1074,6 +1239,11 @@ static const char *eg_internal_string_concat(const char *left, const char *right
     if (node == NULL) { free(result); fputs("out of memory\n", stderr); exit(1); }
     node->value = result; node->next = eg_allocated_strings; eg_allocated_strings = node;
     return result;
+}"#;
+
+const ARRAY_BOUNDS_HELPER: &str = r#"static size_t eg_internal_array_index(uintmax_t index, size_t length) {
+	if (index >= (uintmax_t)length) { fputs("array index out of bounds\n", stderr); exit(1); }
+	return (size_t)index;
 }"#;
 
 fn parse_and_check(source: &str) -> Result<Vec<Function>, CompileError> {
@@ -1330,5 +1500,72 @@ fn main -> i32 {
 		assert!(output.status.success());
 		assert_eq!(String::from_utf8_lossy(&output.stdout), "42\n");
 		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn arrays_compile_index_mutate_and_run() {
+		if Command::new("gcc").arg("--version").output().is_err() { return; }
+		let source = r#"
+fn main -> i32 {
+    values i32mu[] = [10, 20, 30];
+    print values[1];
+    values[1] = 42;
+    print values[1];
+    print values[2];
+    return 0;
+}
+"#;
+		let c = compile(source).expect("fixed-size arrays should compile");
+		assert!(c.contains("int32_t eg_var_values[3] = {10, 20, 30};"));
+		assert!(c.contains("eg_internal_array_index"));
+		let dir = env::temp_dir().join(format!("easygold-array-{}", process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let c_path = dir.join("array.c"); let executable = dir.join("array");
+		fs::write(&c_path, c).unwrap();
+		let build = Command::new("gcc").args(["-std=c11", "-Wall", "-Wextra", "-Werror"]).arg(&c_path).arg("-o").arg(&executable).output().unwrap();
+		assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+		let output = Command::new(&executable).output().unwrap();
+		assert!(output.status.success());
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "20\n42\n30\n");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn rejects_bad_array_types_immutability_and_constant_bounds() {
+		let mixed = "fn main -> i32 { values i32[] = [1, true]; return 0; }";
+		assert!(check_source(mixed).unwrap_err().message.contains("array element type mismatch"));
+		let immutable = "fn main -> i32 { values i32[] = [1, 2]; values[0] = 3; return 0; }";
+		assert!(check_source(immutable).unwrap_err().message.contains("immutable array"));
+		let out_of_bounds = "fn main -> i32 { values i32[] = [1, 2]; print values[2]; return 0; }";
+		assert!(check_source(out_of_bounds).unwrap_err().message.contains("outside valid range"));
+		let empty = "fn main -> i32 { values i32[] = []; return 0; }";
+		assert!(check_source(empty).unwrap_err().message.contains("empty array"));
+	}
+
+	#[test]
+	fn dynamic_array_index_gets_runtime_bounds_check() {
+		if Command::new("gcc").arg("--version").output().is_err() { return; }
+		let source = "fn get index i32 -> i32 { values i32[] = [5, 6]; return values[index]; } fn main -> i32 { print get 2; return 0; }";
+		let c = compile(source).expect("dynamic index compiles and is checked at runtime");
+		let dir = env::temp_dir().join(format!("easygold-array-bounds-{}", process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let c_path = dir.join("bounds.c"); let executable = dir.join("bounds");
+		fs::write(&c_path, c).unwrap();
+		let build = Command::new("gcc").args(["-std=c11", "-Wall", "-Wextra", "-Werror"]).arg(&c_path).arg("-o").arg(&executable).output().unwrap();
+		assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+		let output = Command::new(&executable).output().unwrap();
+		assert!(!output.status.success());
+		assert!(String::from_utf8_lossy(&output.stderr).contains("array index out of bounds"));
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	#[test]
+	fn array_bounds_are_kept_separate_for_each_function() {
+		let source = "fn first -> i32 { values i32[] = [1]; return values[0]; } fn second -> i32 { values i32[] = [2, 3, 4]; return values[2]; } fn main -> i32 { print first; print second; return 0; }";
+		let c = compile(source).expect("same local name with different array lengths should compile");
+		assert!(c.contains("eg_fn_first(void)"));
+		assert!(c.contains("eg_fn_second(void)"));
+		assert!(c.contains("int32_t eg_var_values[1] = {1};"));
+		assert!(c.contains("int32_t eg_var_values[3] = {2, 3, 4};"));
 	}
 }
