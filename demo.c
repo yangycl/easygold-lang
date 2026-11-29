@@ -28,11 +28,16 @@ static const char *eg_internal_string_concat(const char *left, const char *right
     node->value = result; node->next = eg_allocated_strings; eg_allocated_strings = node;
     return result;
 }
-void eg_fn_test(void);
+void eg_fn_ask_name(void);
 int32_t eg_fn_sum_to(const int32_t eg_var_n);
 int32_t main(void);
 
-void eg_fn_test(void) {
+void eg_fn_ask_name(void) {
+    const char * eg_var_name = "";
+    printf("%s\n", "\127\150\141\164\040\151\163\040\171\157\165\162\040\156\141\155\145\077");
+    { char _buffer[1024]; if (scanf("%1023s", _buffer) != 1) { fputs("input error\n", stderr); exit(1); } size_t _len = strlen(_buffer) + 1; char *_value = malloc(_len); if (_value == NULL) { fputs("out of memory\n", stderr); exit(1); } memcpy(_value, _buffer, _len); eg_var_name = _value; }
+    const char *const eg_var_greeting = eg_internal_string_concat("\110\145\154\154\157\054\040", eg_var_name);
+    printf("%s\n", eg_var_greeting);
 }
 int32_t eg_fn_sum_to(const int32_t eg_var_n) {
     int32_t eg_var_total = 0;
@@ -53,6 +58,6 @@ int32_t main(void) {
     } else {
         printf("%s\n", (false) ? "true" : "false");
     }
-    eg_fn_test();
+    eg_fn_ask_name();
     return 0;
 }

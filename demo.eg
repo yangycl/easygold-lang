@@ -1,4 +1,10 @@
-fn test -> void {
+fn ask_name -> void {
+    name stringmu = "";
+    print "What is your name?";
+    input &mu name;
+
+    greeting string = "Hello, " + name;
+    print greeting;
 }
 
 fn sum_to n i32 -> i32 {
@@ -14,10 +20,9 @@ fn sum_to n i32 -> i32 {
 }
 
 fn main -> i32 {
-
     greeting string = "Hello, " + "EasyGold";
     print greeting;
-    
+
     result i32 = sum_to 5;
     print result;
 
@@ -26,6 +31,6 @@ fn main -> i32 {
     } else {
         print false;
     }
-    test;
+    ask_name;
     return 0;
 }

@@ -4,6 +4,10 @@ use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{self, Command};
+#[cfg(test)]
+use std::io::Write as IoWrite;
+#[cfg(test)]
+use std::process::Stdio;
 
 #[derive(Clone, Debug)]
 struct Token {
@@ -116,7 +120,7 @@ enum ExprKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum UnaryOp { Neg, Not }
+enum UnaryOp { Neg, Not, MutBorrow }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BinaryOp { Or, And, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod }
@@ -204,7 +208,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
 			let two = bytes.get(i..i + 2).unwrap_or_default();
 			if [b"->".as_slice(), b"==", b"!=", b"<=", b">=", b"&&", b"||"].contains(&two) {
 				i += 2; column += 2;
-			} else if b"{}(),;:+-*/%<>=!".contains(&b) {
+			} else if b"{}(),;:+-*/%<>=!&".contains(&b) {
 				i += 1; column += 1;
 			} else {
 				let character = source[i..].chars().next().unwrap();
@@ -248,7 +252,7 @@ impl Parser {
 	}
 
 	fn collect_arities(tokens: &[Token]) -> HashMap<String, usize> {
-		let mut arities = HashMap::from([(String::from("print"), 1)]);
+		let mut arities = HashMap::from([(String::from("print"), 1), (String::from("input"), 1)]);
 		let mut i = 0;
 		while i + 2 < tokens.len() {
 			if tokens[i].text != "fn" || !is_identifier(&tokens[i + 1].text) { i += 1; continue; }
@@ -397,6 +401,12 @@ impl Parser {
 		let token = self.current().clone();
 		if self.accept("!") { return Ok(Expr { kind: ExprKind::Unary(UnaryOp::Not, Box::new(self.expression(7)?)), token, ty: None }); }
 		if self.accept("-") { return Ok(Expr { kind: ExprKind::Unary(UnaryOp::Neg, Box::new(self.expression(7)?)), token, ty: None }); }
+		if self.accept("&") {
+			self.expect("mu")?;
+			let name = self.identifier()?;
+			let value = Expr { kind: ExprKind::Name(name.text.clone()), token: name, ty: None };
+			return Ok(Expr { kind: ExprKind::Unary(UnaryOp::MutBorrow, Box::new(value)), token, ty: None });
+		}
 		if self.accept("(") { let expr = self.expression(1)?; self.expect(")")?; return Ok(expr); }
 		if token.text == "true" || token.text == "false" { self.take(); return Ok(Expr { kind: ExprKind::Bool(token.text == "true"), token, ty: None }); }
 		if token.text.starts_with('"') {
@@ -450,7 +460,7 @@ impl Parser {
 }
 
 fn starts_expression(token: &Token) -> bool {
-	token.text == "(" || token.text == "!" || token.text == "-" || token.text == "true" || token.text == "false"
+	token.text == "(" || token.text == "!" || token.text == "-" || token.text == "&" || token.text == "true" || token.text == "false"
 		|| token.text.starts_with('"') || token.text.starts_with('\'')
 		|| token.text.as_bytes().first().is_some_and(u8::is_ascii_digit)
 		|| (is_identifier(&token.text) && !["else", "return", "if", "while", "for"].contains(&token.text.as_str()))
@@ -500,7 +510,9 @@ impl Checker {
 		let main = self.functions.get("main").ok_or_else(|| CompileError::global("missing entry point `fn main -> i32`"))?;
 		if !main.0.is_empty() || main.1 != Type::I32 { return Err(CompileError::global("main must have signature `fn main -> i32`")); }
 		for function in functions {
-			if function.name == "print" { return Err(CompileError { line: function.line, column: 1, message: "function name `print` is reserved".into() }); }
+			if function.name == "print" || function.name == "input" {
+				return Err(CompileError { line: function.line, column: 1, message: format!("function name {:?} is reserved", function.name) });
+			}
 			self.return_type = function.return_type;
 			self.scopes = vec![HashMap::new()];
 			for param in &function.params {
@@ -547,6 +559,7 @@ impl Checker {
 
 	fn check_call(&mut self, call_name: &str, args: &mut [Expr], call_token: &Token, allow_void: bool) -> Result<Type, CompileError> {
 		if call_name == "print" { return Err(Self::fail(call_token, "print is a statement, not an expression")); }
+		if call_name == "input" { return Err(Self::fail(call_token, "input is a statement, not an expression")); }
 		let (params, return_type) = self.functions.get(call_name).cloned()
 			.ok_or_else(|| Self::fail(call_token, format!("unknown function {call_name:?}")))?;
 		if params.len() != args.len() {
@@ -681,6 +694,26 @@ impl Checker {
 			}
 			StmtKind::Call(expr) => {
 				if let ExprKind::Call(name, args) = &mut expr.kind {
+					if name == "input" {
+						if args.len() != 1 { return Err(Self::fail(&expr.token, "input expects exactly one `&mu variable` argument")); }
+						let ExprKind::Unary(UnaryOp::MutBorrow, value) = &mut args[0].kind else {
+							return Err(Self::fail(&args[0].token, "input requires an explicit mutable borrow: `input &mu variable;`"));
+						};
+						let ExprKind::Name(variable_name) = &value.kind else {
+							return Err(Self::fail(&value.token, "input can mutably borrow only a named variable"));
+						};
+						let info = self.lookup(variable_name, &value.token)?;
+						if !info.mutable() {
+							return Err(Self::fail(&value.token, format!("ImmutableBorrowAsMut: input cannot mutably borrow immutable variable {variable_name:?}")));
+						}
+						if info.ty == Type::Void {
+							return Err(Self::fail(&value.token, "input cannot read a void value"));
+						}
+						value.ty = Some(info.ty);
+						args[0].ty = Some(info.ty);
+						expr.ty = Some(Type::Void);
+						return Ok(false);
+					}
 					if name == "print" {
 						if args.len() != 1 { return Err(Self::fail(&expr.token, "print expects one value")); }
 						let ty = self.check_expr(&mut args[0], false)?;
@@ -715,9 +748,11 @@ impl Checker {
 						if !inner_type.is_signed() && !inner_type.is_float() { return Err(Self::fail(&expr.token, "unary minus requires a signed number")); }
 						inner_type
 					}
-				} else {
+				} else if matches!(op, UnaryOp::Not) {
 					if self.check_expr(inner, false)? != Type::Bool { return Err(Self::fail(&expr.token, "! requires bool")); }
 					Type::Bool
+				} else {
+					return Err(Self::fail(&expr.token, "`&mu` is only valid as the argument to `input`"));
 				}
 			}
 			ExprKind::Binary(op, left, right) => {
@@ -856,8 +891,15 @@ impl CGenerator {
 				StmtKind::Return(value) => lines.push(match value { Some(e) => format!("{indent}return {};", self.expr(e)), None => format!("{indent}return;") }),
 				StmtKind::Call(expr) => {
 					if let ExprKind::Call(name, args) = &expr.kind {
-						if name == "print" { lines.push(self.print_stmt(&args[0], &indent)); }
-						else { lines.push(format!("{indent}{};", self.expr(expr))); }
+						if name == "print" {
+							lines.push(self.print_stmt(&args[0], &indent));
+						} else if name == "input" {
+							let ExprKind::Unary(UnaryOp::MutBorrow, value) = &args[0].kind else { unreachable!("input is checked before code generation") };
+							let ExprKind::Name(variable_name) = &value.kind else { unreachable!("input target is checked before code generation") };
+							lines.push(self.input_stmt(variable_name, args[0].ty.unwrap(), &indent));
+						} else {
+							lines.push(format!("{indent}{};", self.expr(expr)));
+						}
 					}
 				}
 				StmtKind::If { condition, yes, no } => {
@@ -895,6 +937,26 @@ impl CGenerator {
 		}
 	}
 
+	fn input_stmt(&self, name: &str, ty: Type, indent: &str) -> String {
+		let c_name = self.name_ref(name);
+		match ty {
+			Type::Bool => format!("{indent}{{ int _tmp; if (scanf(\"%d\", &_tmp) != 1) {{ fputs(\"input error\\n\", stderr); exit(1); }} {c_name} = (_tmp != 0); }}"),
+			Type::Char => format!("{indent}if (scanf(\" %c\", &{c_name}) != 1) {{ fputs(\"input error\\n\", stderr); exit(1); }}"),
+			Type::F32 => format!("{indent}if (scanf(\"%f\", &{c_name}) != 1) {{ fputs(\"input error\\n\", stderr); exit(1); }}"),
+			Type::F64 => format!("{indent}if (scanf(\"%lf\", &{c_name}) != 1) {{ fputs(\"input error\\n\", stderr); exit(1); }}"),
+			Type::String => format!("{indent}{{ char _buffer[1024]; if (scanf(\"%1023s\", _buffer) != 1) {{ fputs(\"input error\\n\", stderr); exit(1); }} size_t _len = strlen(_buffer) + 1; char *_value = malloc(_len); if (_value == NULL) {{ fputs(\"out of memory\\n\", stderr); exit(1); }} memcpy(_value, _buffer, _len); {c_name} = _value; }}"),
+			ty if ty.is_integer() => {
+				let (signed, width) = match ty {
+					Type::I8 => (true, "8"), Type::I16 => (true, "16"), Type::I32 => (true, "32"), Type::I64 => (true, "64"), Type::Isize => (true, "PTR"),
+					Type::U8 => (false, "8"), Type::U16 => (false, "16"), Type::U32 => (false, "32"), Type::U64 => (false, "64"), Type::Usize => (false, "PTR"), _ => unreachable!(),
+				};
+				let macro_name = if signed { "SCNd" } else { "SCNu" };
+				format!("{indent}if (scanf(\"%\" {macro_name}{width}, &{c_name}) != 1) {{ fputs(\"input error\\n\", stderr); exit(1); }}")
+			}
+			_ => unreachable!("input type is validated before C generation"),
+		}
+	}
+
 	fn expr(&self, expr: &Expr) -> String {
 		match &expr.kind {
 			ExprKind::Int(value, ty) => c_int_literal(*value, *ty),
@@ -906,7 +968,11 @@ impl CGenerator {
 			}
 			ExprKind::Bool(value) => value.to_string(), ExprKind::Char(value) => value.to_string(),
 			ExprKind::String(value) => c_string(value), ExprKind::Name(name) => self.name_ref(name),
-			ExprKind::Unary(op, inner) => format!("({}{})", if matches!(op, UnaryOp::Neg) { "-" } else { "!" }, self.expr(inner)),
+			ExprKind::Unary(op, inner) => match op {
+				UnaryOp::Neg => format!("(-{})", self.expr(inner)),
+				UnaryOp::Not => format!("(!{})", self.expr(inner)),
+				UnaryOp::MutBorrow => format!("&{}", self.expr(inner)),
+			},
 			ExprKind::Binary(op, left, right) => {
 				let lhs = self.expr(left); let rhs = self.expr(right);
 				if *op == BinaryOp::Add && expr.ty == Some(Type::String) { return format!("eg_internal_string_concat({lhs}, {rhs})"); }
@@ -1230,5 +1296,39 @@ fn main -> i32 {
 		let c = compile(source).expect("mutable scalar borrow should compile");
 		assert!(c.contains("int32_t *eg_var_value"));
 		assert!(c.contains("eg_fn_increment(&eg_var_number)"));
+	}
+
+	#[test]
+	fn input_requires_an_explicit_mutable_borrow() {
+		let source = "fn main -> i32 { value i32mu = 0; input &mu value; print value; return 0; }";
+		check_source(source).expect("explicit mutable input borrow should pass");
+		let c = compile(source).expect("input should generate C");
+		assert!(c.contains("scanf(\"%\" SCNd32, &eg_var_value)"));
+
+		let direct_name = "fn main -> i32 { value i32mu = 0; input value; return 0; }";
+		assert!(check_source(direct_name).unwrap_err().message.contains("explicit mutable borrow"));
+		let old_spelling = "fn main -> i32 { value i32mu = 0; input &mut value; return 0; }";
+		assert!(check_source(old_spelling).is_err());
+		let immutable = "fn main -> i32 { value i32 = 0; input &mu value; return 0; }";
+		assert!(check_source(immutable).unwrap_err().message.contains("ImmutableBorrowAsMut"));
+	}
+
+	#[test]
+	fn input_reads_mutably_borrowed_scalar_at_runtime() {
+		if Command::new("gcc").arg("--version").output().is_err() { return; }
+		let source = "fn main -> i32 { value i32mu = 0; input &mu value; print value; return 0; }";
+		let c = compile(source).expect("source should compile");
+		let dir = env::temp_dir().join(format!("easygold-input-{}", process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let c_path = dir.join("input.c"); let executable = dir.join("input");
+		fs::write(&c_path, c).unwrap();
+		let build = Command::new("gcc").args(["-std=c11", "-Wall", "-Wextra", "-Werror"]).arg(&c_path).arg("-o").arg(&executable).output().unwrap();
+		assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+		let mut child = Command::new(&executable).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+		child.stdin.take().unwrap().write_all(b"42\n").unwrap();
+		let output = child.wait_with_output().unwrap();
+		assert!(output.status.success());
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "42\n");
+		let _ = fs::remove_dir_all(dir);
 	}
 }
