@@ -1,6 +1,6 @@
 //! C 程式碼產生：走訪已檢查的 AST，輸出 C 原始碼與執行期安全輔助函式。
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Stmt, StmtKind, Type, UnaryOp, Update};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Program, Stmt, StmtKind, StructDef, Type, UnaryOp, Update};
 use crate::checker::parse_and_check;
 use crate::error::CompileError;
 use std::collections::{HashMap, HashSet};
@@ -11,21 +11,25 @@ pub(crate) struct CGenerator {
 	needs_bounds_check: bool,
 	helpers: Vec<String>,
 	signatures: HashMap<String, Vec<Param>>,
+	structs: Vec<StructDef>,
 	mut_borrow_params: HashSet<String>,
+	struct_ptr_params: HashSet<String>,
 	array_lengths: HashMap<String, usize>,
 }
 
 impl CGenerator {
-	pub(crate) fn new(functions: &[Function]) -> Self {
+	pub(crate) fn new(program: &Program) -> Self {
 		let mut generator = Self {
 			needs_concat: false,
 			needs_bounds_check: false,
 			helpers: Vec::new(),
-			signatures: functions.iter().map(|f| (f.name.clone(), f.params.clone())).collect(),
+			signatures: program.functions.iter().map(|f| (f.name.clone(), f.params.clone())).collect(),
+			structs: program.structs.clone(),
 			mut_borrow_params: HashSet::new(),
+			struct_ptr_params: HashSet::new(),
 			array_lengths: HashMap::new(),
 		};
-		for function in functions { for statement in &function.body { generator.scan_stmt(statement); } }
+		for function in &program.functions { for statement in &function.body { generator.scan_stmt(statement); } }
 		generator
 	}
 
@@ -51,6 +55,9 @@ impl CGenerator {
 				self.scan_expr(condition); for s in body { self.scan_stmt(s); }
 				if let Some(update) = update { match update { Update::Assign(_, e, _) | Update::Value(e) => self.scan_expr(e) } }
 			}
+			StmtKind::AssignField { target, value } => {
+				self.scan_expr(target); self.scan_expr(value);
+			}
 		}
 	}
 
@@ -59,7 +66,7 @@ impl CGenerator {
 			ExprKind::Binary(op, left, right) => {
 				if *op == BinaryOp::Add && expr.ty == Some(Type::String) { self.needs_concat = true; }
 				if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-					let ty = left.ty.unwrap(); let name = format!("{}_{}", if *op == BinaryOp::Div { "div" } else { "mod" }, type_tag(ty));
+					let ty = left.ty.clone().unwrap(); let name = format!("{}_{}", if *op == BinaryOp::Div { "div" } else { "mod" }, type_tag(ty));
 					if !self.helpers.contains(&name) { self.helpers.push(name); }
 				}
 				self.scan_expr(left); self.scan_expr(right);
@@ -68,18 +75,29 @@ impl CGenerator {
 			ExprKind::Call(_, args) => for arg in args { self.scan_expr(arg); },
 			ExprKind::Array(elements) => for element in elements { self.scan_expr(element); },
 			ExprKind::Index(array, index) => { self.needs_bounds_check = true; self.scan_expr(array); self.scan_expr(index); },
+			ExprKind::StructInit { fields, .. } => { for (_, e) in fields { self.scan_expr(e); } },
+			ExprKind::FieldAccess { target, .. } => self.scan_expr(target),
 			_ => {}
 		}
 	}
 
-	pub(crate) fn generate(&mut self, functions: &[Function]) -> String {
+	pub(crate) fn generate(&mut self, program: &Program) -> String {
 		let mut out = String::from("#include <stdbool.h>\n#include <stdint.h>\n#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <string.h>\n\n");
 		if self.needs_concat { out.push_str(STRING_HELPER); out.push('\n'); }
 		if self.needs_bounds_check { out.push_str(ARRAY_BOUNDS_HELPER); out.push('\n'); }
 		for helper in &self.helpers { out.push_str(&self.division_helper(helper)); out.push('\n'); }
-		for function in functions { let _ = writeln!(out, "{};", self.signature(function)); }
+		// Emit struct typedefs
+		for sdef in &self.structs {
+			let _ = writeln!(out, "typedef struct {{");
+			for (fname, fty) in &sdef.fields {
+				let _ = writeln!(out, "    {} {};", fty.c_type(), fname);
+			}
+			let _ = writeln!(out, "}} {};", sdef.name);
+			out.push('\n');
+		}
+		for function in &program.functions { let _ = writeln!(out, "{};", self.signature(function)); }
 		out.push('\n');
-		for function in functions { out.push_str(&self.function(function)); out.push('\n'); }
+		for function in &program.functions { out.push_str(&self.function(function)); out.push('\n'); }
 		out
 	}
 
@@ -93,9 +111,14 @@ impl CGenerator {
 			.filter(|param| param.mode == ParamMode::MutBorrow)
 			.map(|param| param.name.clone())
 			.collect();
+		self.struct_ptr_params = function.params.iter()
+			.filter(|param| matches!(param.ty, Type::Struct(_)) && matches!(param.mode, ParamMode::Borrow | ParamMode::MutBorrow))
+			.map(|param| param.name.clone())
+			.collect();
 		let mut lines = vec![format!("{} {{", self.signature(function))];
 		self.block(&function.body, 1, &mut lines);
 		self.mut_borrow_params.clear();
+		self.struct_ptr_params.clear();
 		lines.push("}".into()); lines.join("\n")
 	}
 
@@ -110,7 +133,7 @@ impl CGenerator {
 						let initializers = elements.iter().map(|element| self.expr(element)).collect::<Vec<_>>().join(", ");
 						lines.push(format!("{indent}{qualifiers}{} {}[{length}] = {{{initializers}}};", ty.c_type(), c_var(name)));
 					} else {
-						lines.push(format!("{indent}{} = {};", c_decl(*ty, &c_var(name), *mutable), self.expr(value)));
+						lines.push(format!("{indent}{} = {};", c_decl(ty.clone(), &c_var(name), *mutable), self.expr(value)));
 					}
 				}
 				StmtKind::Assign { name, value } => lines.push(format!("{indent}{} = {};", self.name_ref(name), self.expr(value))),
@@ -126,7 +149,7 @@ impl CGenerator {
 						} else if name == "input" {
 							let ExprKind::Unary(UnaryOp::MutBorrow, value) = &args[0].kind else { unreachable!("input is checked before code generation") };
 							let ExprKind::Name(variable_name) = &value.kind else { unreachable!("input target is checked before code generation") };
-							lines.push(self.input_stmt(variable_name, args[0].ty.unwrap(), &indent));
+							lines.push(self.input_stmt(variable_name, args[0].ty.clone().unwrap(), &indent));
 						} else {
 							lines.push(format!("{indent}{};", self.expr(expr)));
 						}
@@ -145,13 +168,16 @@ impl CGenerator {
 					}
 					lines.push(format!("{indent}}}"));
 				}
+				StmtKind::AssignField { target, value } => {
+					lines.push(format!("{indent}{} = {};", self.expr(target), self.expr(value)));
+				}
 			}
 		}
 	}
 
 	fn print_stmt(&self, expr: &Expr, indent: &str) -> String {
 		let value = self.expr(expr);
-		match expr.ty.unwrap() {
+		match expr.ty.clone().unwrap() {
 			Type::Bool => format!("{indent}printf(\"%s\\n\", ({value}) ? \"true\" : \"false\");"),
 			Type::String => format!("{indent}printf(\"%s\\n\", {value});"),
 			Type::Char => format!("{indent}printf(\"%c\\n\", {value});"),
@@ -189,7 +215,7 @@ impl CGenerator {
 
 	fn expr(&self, expr: &Expr) -> String {
 		match &expr.kind {
-			ExprKind::Int(value, ty) => c_int_literal(*value, *ty),
+			ExprKind::Int(value, ty) => c_int_literal(*value, ty.clone()),
 			ExprKind::Float(value, ty) => {
 				let mut literal = value.to_string();
 				if !literal.contains('.') && !literal.contains('e') && !literal.contains('E') { literal.push_str(".0"); }
@@ -206,7 +232,7 @@ impl CGenerator {
 			ExprKind::Binary(op, left, right) => {
 				let lhs = self.expr(left); let rhs = self.expr(right);
 				if *op == BinaryOp::Add && expr.ty == Some(Type::String) { return format!("eg_internal_string_concat({lhs}, {rhs})"); }
-				if matches!(op, BinaryOp::Div | BinaryOp::Mod) { return format!("eg_internal_{}_{}({lhs}, {rhs})", if *op == BinaryOp::Div { "div" } else { "mod" }, type_tag(left.ty.unwrap())); }
+				if matches!(op, BinaryOp::Div | BinaryOp::Mod) { return format!("eg_internal_{}_{}({lhs}, {rhs})", if *op == BinaryOp::Div { "div" } else { "mod" }, type_tag(left.ty.clone().unwrap())); }
 				if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && left.ty == Some(Type::String) {
 					return format!("(strcmp({lhs}, {rhs}) {} 0)", if *op == BinaryOp::Eq { "==" } else { "!=" });
 				}
@@ -222,11 +248,33 @@ impl CGenerator {
 				let params = self.signatures.get(name);
 				let rendered = args.iter().enumerate().map(|(index, arg)| {
 					let value = self.expr(arg);
-					if params.and_then(|items| items.get(index)).is_some_and(|param| param.mode == ParamMode::MutBorrow) {
-						if let ExprKind::Name(variable) = &arg.kind { format!("&{}", self.name_ref(variable)) } else { value }
-					} else { value }
+					if let Some(param) = params.and_then(|items| items.get(index)) {
+						if param.mode == ParamMode::MutBorrow {
+							if let ExprKind::Name(variable) = &arg.kind { return format!("&{}", self.name_ref(variable)); }
+						}
+						if param.mode == ParamMode::Borrow && matches!(param.ty, Type::Struct(_)) {
+							if let ExprKind::Name(variable) = &arg.kind { return format!("&{}", self.name_ref(variable)); }
+						}
+					}
+					value
 				}).collect::<Vec<_>>().join(", ");
 				format!("{}({rendered})", c_fn(name))
+			}
+			ExprKind::StructInit { name, fields } => {
+				let parts = fields.iter().map(|(field, value)| format!(".{} = {}", field, self.expr(value))).collect::<Vec<_>>().join(", ");
+				format!("({name}){{ {parts} }}")
+			}
+			ExprKind::FieldAccess { target, field } => {
+				let use_arrow = match &target.kind {
+					ExprKind::Name(n) => self.struct_ptr_params.contains(n),
+					_ => false,
+				};
+				let base = self.expr(target);
+				if use_arrow {
+					format!("{base}->{field}")
+				} else {
+					format!("{base}.{field}")
+				}
 			}
 		}
 	}
@@ -254,7 +302,7 @@ fn c_operator(op: BinaryOp) -> &'static str {
 }
 
 fn type_tag(ty: Type) -> &'static str {
-	match ty { Type::I8 => "i8", Type::I16 => "i16", Type::I32 => "i32", Type::I64 => "i64", Type::Isize => "isize", Type::U8 => "u8", Type::U16 => "u16", Type::U32 => "u32", Type::U64 => "u64", Type::Usize => "usize", Type::F32 => "f32", Type::F64 => "f64", Type::Bool => "bool", Type::Char => "char", Type::String => "string", Type::Void => "void" }
+	match ty { Type::I8 => "i8", Type::I16 => "i16", Type::I32 => "i32", Type::I64 => "i64", Type::Isize => "isize", Type::U8 => "u8", Type::U16 => "u16", Type::U32 => "u32", Type::U64 => "u64", Type::Usize => "usize", Type::F32 => "f32", Type::F64 => "f64", Type::Bool => "bool", Type::Char => "char", Type::String => "string", Type::Void => "void", Type::Struct(_) => "struct" }
 }
 
 fn type_from_tag(tag: &str) -> Type { Type::parse(tag).unwrap() }
@@ -268,11 +316,18 @@ fn c_decl(ty: Type, name: &str, mutable: bool) -> String {
 }
 
 fn c_param_decl(param: &Param) -> String {
-	if param.mode == ParamMode::MutBorrow {
-		let pointer_type = if param.ty == Type::String { "const char **".to_string() } else { format!("{} *", param.ty.c_type()) };
-		format!("{pointer_type}{}", c_var(&param.name))
-	} else {
-		c_decl(param.ty, &c_var(&param.name), param.mutable_binding)
+	match param.mode {
+		ParamMode::MutBorrow => {
+			let pointer_type = if param.ty == Type::String { "const char **".to_string() } else { format!("{} *", param.ty.c_type()) };
+			format!("{pointer_type}{}", c_var(&param.name))
+		}
+		ParamMode::Borrow if matches!(param.ty, Type::Struct(_)) => {
+			format!("const {} *{}", param.ty.c_type(), c_var(&param.name))
+		}
+		ParamMode::Borrow if param.ty == Type::String => {
+			format!("const char * const {}", c_var(&param.name))
+		}
+		_ => c_decl(param.ty.clone(), &c_var(&param.name), param.mutable_binding)
 	}
 }
 
@@ -318,8 +373,8 @@ const ARRAY_BOUNDS_HELPER: &str = r#"static size_t eg_internal_array_index(uintm
 }"#;
 
 pub(crate) fn compile(source: &str) -> Result<String, CompileError> {
-	let functions = parse_and_check(source)?;
-	let mut generator = CGenerator::new(&functions);
-	Ok(generator.generate(&functions))
+	let program = parse_and_check(source)?;
+	let mut generator = CGenerator::new(&program);
+	Ok(generator.generate(&program))
 }
 

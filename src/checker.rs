@@ -1,6 +1,6 @@
 //! 語意檢查：處理型別、名稱、所有權、借用與陣列索引安全性。
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Stmt, StmtKind, Type, UnaryOp, Update};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Program, Stmt, StmtKind, StructDef, Type, UnaryOp, Update};
 use crate::parser::Parser;
 use crate::error::CompileError;
 use std::collections::HashMap;
@@ -27,14 +27,16 @@ impl VariableInfo {
 
 pub(crate) struct Checker {
 	functions: HashMap<String, (Vec<Param>, Type)>,
+	structs: HashMap<String, StructDef>,
 	scopes: Vec<HashMap<String, VariableInfo>>,
 	return_type: Type,
 }
 
 impl Checker {
-	pub(crate) fn new(functions: &[Function]) -> Self {
-		let signatures = functions.iter().map(|f| (f.name.clone(), (f.params.clone(), f.return_type))).collect();
-		Self { functions: signatures, scopes: Vec::new(), return_type: Type::Void }
+	pub(crate) fn new(program: &Program) -> Self {
+		let signatures = program.functions.iter().map(|f| (f.name.clone(), (f.params.clone(), f.return_type.clone()))).collect();
+		let structs = program.structs.iter().map(|s| (s.name.clone(), s.clone())).collect();
+		Self { functions: signatures, structs, scopes: Vec::new(), return_type: Type::Void }
 	}
 
 	pub(crate) fn check(&mut self, functions: &mut [Function]) -> Result<(), CompileError> {
@@ -44,7 +46,7 @@ impl Checker {
 			if function.name == "print" || function.name == "input" {
 				return Err(CompileError { line: function.line, column: 1, message: format!("function name {:?} is reserved", function.name) });
 			}
-			self.return_type = function.return_type;
+			self.return_type = function.return_type.clone();
 			self.scopes = vec![HashMap::new()];
 			for param in &function.params {
 				let state = match param.mode {
@@ -53,7 +55,7 @@ impl Checker {
 					ParamMode::Take if param.mutable_binding => OwnershipState::MutableOwned,
 					ParamMode::Take => OwnershipState::Owned,
 				};
-				if self.scopes[0].insert(param.name.clone(), VariableInfo { ty: param.ty, state, array_len: None }).is_some() {
+				if self.scopes[0].insert(param.name.clone(), VariableInfo { ty: param.ty.clone(), state, array_len: None }).is_some() {
 					return Err(CompileError { line: function.line, column: 1, message: format!("duplicate parameter {:?}", param.name) });
 				}
 			}
@@ -165,7 +167,7 @@ impl Checker {
 					}
 				}
 				let state = if *mutable { OwnershipState::MutableOwned } else { OwnershipState::Owned };
-				self.scopes.last_mut().unwrap().insert(name.clone(), VariableInfo { ty: *ty, state, array_len: *array_len }); Ok(false)
+				self.scopes.last_mut().unwrap().insert(name.clone(), VariableInfo { ty: ty.clone(), state, array_len: *array_len }); Ok(false)
 			}
 			StmtKind::Assign { name, value } => {
 				let info = self.lookup(name, &stmt.token)?;
@@ -189,13 +191,13 @@ impl Checker {
 			}
 			StmtKind::Return(value) => {
 				match value {
-					None if self.return_type != Type::Void => return Err(Self::fail(&stmt.token, format!("expected {:?} return value", self.return_type))),
-					Some(_) if self.return_type == Type::Void => return Err(Self::fail(&stmt.token, "void function cannot return a value")),
+					None if self.return_type.clone() != Type::Void => return Err(Self::fail(&stmt.token, format!("expected {:?} return value", self.return_type.clone()))),
+					Some(_) if self.return_type.clone() == Type::Void => return Err(Self::fail(&stmt.token, "void function cannot return a value")),
 					Some(expr) => {
 						if matches!(expr.kind, ExprKind::Array(_)) { return Err(Self::fail(&expr.token, "arrays cannot be returned yet")); }
 						let actual = self.check_expr(expr, false)?;
-						if actual != self.return_type { return Err(Self::fail(&stmt.token, format!("expected {:?}, found {actual:?}", self.return_type))); }
-						if self.return_type == Type::String {
+						if actual != self.return_type.clone() { return Err(Self::fail(&stmt.token, format!("expected {:?}, found {actual:?}", self.return_type.clone()))); }
+						if self.return_type.clone() == Type::String {
 							if let ExprKind::Name(name) = &expr.kind {
 								let info = self.lookup(name, &expr.token)?;
 								if matches!(info.state, OwnershipState::Borrowed | OwnershipState::MutBorrowed) { return Err(Self::fail(&expr.token, format!("cannot return borrowed variable {name:?}; this would outlive its owner"))); }
@@ -224,7 +226,7 @@ impl Checker {
 					if !matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne) { return Err(Self::fail(&condition.token, "invalid for-loop condition")); }
 					let ExprKind::Name(name) = &left.kind else { return Err(Self::fail(&condition.token, "for condition must start with a control variable")); };
 					let control = self.lookup(name, &condition.token)?;
-					let control_type = control.ty;
+					let control_type = control.ty.clone();
 					if !control.mutable() || !control_type.is_numeric() { return Err(Self::fail(&condition.token, "for control variable must be mutable and numeric")); }
 					match update {
 						Update::Assign(target, value, token) => {
@@ -251,7 +253,7 @@ impl Checker {
 						let info = self.lookup(variable_name, &value.token)?;
 						if !info.mutable() { return Err(Self::fail(&value.token, format!("ImmutableBorrowAsMut: input cannot mutably borrow immutable variable {variable_name:?}"))); }
 						if info.ty == Type::Void { return Err(Self::fail(&value.token, "input cannot read a void value")); }
-						value.ty = Some(info.ty); args[0].ty = Some(info.ty); expr.ty = Some(Type::Void);
+						value.ty = Some(info.ty.clone()); args[0].ty = Some(info.ty); expr.ty = Some(Type::Void);
 						return Ok(false);
 					}
 					if name == "print" {
@@ -263,6 +265,29 @@ impl Checker {
 					}
 				}
 				self.check_expr(expr, true)?; Ok(false)
+			}
+			StmtKind::AssignField { target, value } => {
+				// Ensure the root of the field path is a mutable variable
+				fn root_name(expr: &Expr) -> Option<&str> {
+					match &expr.kind {
+						ExprKind::Name(n) => Some(n.as_str()),
+						ExprKind::FieldAccess { target, .. } => root_name(target),
+						_ => None,
+					}
+				}
+				let Some(root) = root_name(target) else {
+					return Err(Self::fail(&stmt.token, "field assignment target must start with a variable"));
+				};
+				let info = self.lookup(root, &stmt.token)?;
+				if !info.mutable() {
+					return Err(Self::fail(&stmt.token, format!("cannot modify field of immutable variable {root:?}; add `mu` to its type")));
+				}
+				let field_ty = self.check_expr(target, false)?;
+				let actual = self.check_expr(value, false)?;
+				if actual != field_ty {
+					return Err(Self::fail(&stmt.token, format!("cannot assign {actual:?} to field of type {field_ty:?}")));
+				}
+				Ok(false)
 			}
 		}
 	}
@@ -283,9 +308,9 @@ impl Checker {
 			ExprKind::Int(value, ty) => {
 				let (min, max) = ty.int_limits().ok_or_else(|| Self::fail(&expr.token, "invalid integer type"))?;
 				if *value < min || (*value >= 0 && *value as u128 > max) { return Err(Self::fail(&expr.token, format!("integer outside {:?} range", ty))); }
-				*ty
+				ty.clone()
 			}
-			ExprKind::Float(value, ty) => { if *ty == Type::F32 && value.abs() > f32::MAX as f64 { return Err(Self::fail(&expr.token, "float outside f32 range")); } *ty }
+			ExprKind::Float(value, ty) => { if *ty == Type::F32 && value.abs() > f32::MAX as f64 { return Err(Self::fail(&expr.token, "float outside f32 range")); } ty.clone() }
 			ExprKind::Bool(_) => Type::Bool,
 			ExprKind::Char(_) => Type::Char,
 			ExprKind::String(value) => { if value.contains('\0') { return Err(Self::fail(&expr.token, "string cannot contain NUL")); } Type::String }
@@ -317,7 +342,7 @@ impl Checker {
 				if matches!(inner.kind, ExprKind::Array(_)) { return Err(Self::fail(&inner.token, "array literals can only initialize array variables")); }
 				if matches!(op, UnaryOp::Neg) {
 					if let ExprKind::Int(value, operand_type) = &mut inner.kind {
-						if operand_type.is_signed() && -*value >= operand_type.int_limits().unwrap().0 { *value = -*value; *operand_type }
+						if operand_type.is_signed() && -*value >= operand_type.int_limits().unwrap().0 { *value = -*value; operand_type.clone() }
 						else { return Err(Self::fail(&expr.token, "negative literal outside signed type range")); }
 					} else {
 						let inner_type = self.check_expr(inner, false)?;
@@ -352,19 +377,69 @@ impl Checker {
 				}
 			}
 			ExprKind::Call(name, args) => self.check_call(name, args, &expr.token, allow_void)?,
+			ExprKind::StructInit { name, fields } => {
+				let sdef = self.structs.get(name).cloned().ok_or_else(|| Self::fail(&expr.token, format!("unknown struct type {name:?}")))?;
+				let mut provided: HashMap<String, ()> = HashMap::new();
+				for (fname, fexpr) in fields.iter_mut() {
+					if provided.insert(fname.clone(), ()).is_some() {
+						return Err(Self::fail(&fexpr.token, format!("duplicate field {fname:?} in struct initializer")));
+					}
+					let expected = sdef.fields.iter().find(|(n, _)| n == fname).map(|(_, t)| t.clone())
+						.ok_or_else(|| Self::fail(&fexpr.token, format!("unknown field {fname:?} for struct {name:?}")))?;
+					let actual = self.check_expr(fexpr, false)?;
+					if actual != expected {
+						return Err(Self::fail(&fexpr.token, format!("field {fname:?} expects {:?}, found {actual:?}", expected)));
+					}
+				}
+				for (fname, _) in &sdef.fields {
+					if !provided.contains_key(fname) {
+						return Err(Self::fail(&expr.token, format!("missing field {fname:?} in struct {name:?} initializer")));
+					}
+				}
+				Type::Struct(name.clone())
+			}
+			ExprKind::FieldAccess { target, field } => {
+				let target_ty = self.check_expr(target, false)?;
+				match &target_ty {
+					Type::Struct(sname) => {
+						let sdef = self.structs.get(sname).cloned().ok_or_else(|| Self::fail(&expr.token, format!("unknown struct type {sname:?}")))?;
+						sdef.fields.iter().find(|(n, _)| n == field).map(|(_, t)| t.clone())
+							.ok_or_else(|| Self::fail(&expr.token, format!("struct {sname:?} has no field {field:?}")))?
+					}
+					_ => return Err(Self::fail(&expr.token, format!("cannot access field {field:?} on non-struct type"))),
+				}
+			}
 		};
-		expr.ty = Some(ty); Ok(ty)
+		expr.ty = Some(ty.clone()); Ok(ty)
 	}
 }
 
-pub(crate) fn parse_and_check(source: &str) -> Result<Vec<Function>, CompileError> {
-	let mut functions = Parser::new(source)?.parse()?;
+pub(crate) fn parse_and_check(source: &str) -> Result<Program, CompileError> {
+	let mut program = Parser::new(source)?.parse()?;
+	// Pass 1: register structs
+	let mut struct_names = HashMap::new();
+	for sdef in &program.structs {
+		if struct_names.insert(sdef.name.clone(), ()).is_some() {
+			return Err(CompileError { line: sdef.line, column: 1, message: format!("duplicate struct {:?}", sdef.name) });
+		}
+		let mut field_names = HashMap::new();
+		for (fname, fty) in &sdef.fields {
+			if field_names.insert(fname.clone(), ()).is_some() {
+				return Err(CompileError { line: sdef.line, column: 1, message: format!("duplicate field {fname:?} in struct {:?}", sdef.name) });
+			}
+			// MVP: reject nested struct and array fields
+			if matches!(fty, Type::Struct(_)) {
+				return Err(CompileError { line: sdef.line, column: 1, message: format!("nested struct fields are not supported yet (field {fname:?} in {:?})", sdef.name) });
+			}
+		}
+	}
 	let mut names = HashMap::new();
-	for function in &functions {
+	for function in &program.functions {
 		if names.insert(function.name.clone(), ()).is_some() { return Err(CompileError { line: function.line, column: 1, message: format!("duplicate function {:?}", function.name) }); }
 	}
-	let mut checker = Checker::new(&functions); checker.check(&mut functions)?;
-	Ok(functions)
+	let mut checker = Checker::new(&program);
+	checker.check(&mut program.functions)?;
+	Ok(program)
 }
 
 pub(crate) fn check_source(source: &str) -> Result<(), CompileError> {

@@ -77,7 +77,7 @@ pub(crate) fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
 			let two = bytes.get(i..i + 2).unwrap_or_default();
 			if [b"->".as_slice(), b"==", b"!=", b"<=", b">=", b"&&", b"||"].contains(&two) {
 				i += 2; column += 2;
-			} else if b"{}[](),;:+-*/%<>=!&".contains(&b) {
+			} else if b"{}[](),;:+-*/%<>=!&.".contains(&b) {
 				i += 1; column += 1;
 			} else {
 				let character = source[i..].chars().next().unwrap();

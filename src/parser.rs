@@ -1,19 +1,29 @@
 //! 語法解析：依照 EasyGold 文法規則，將 token 序列建立為 AST。
 
-use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Stmt, StmtKind, Type, UnaryOp, Update};
+use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Program, Stmt, StmtKind, StructDef, Type, UnaryOp, Update};
 use crate::token::{decode_literal, is_identifier, tokenize, Token};
 use crate::error::CompileError;
 use std::collections::HashMap;
 
 pub(crate) fn parse_parameter_type(token: &Token) -> Result<(&str, ParamMode), CompileError> {
 	if let Some(base) = token.text.strip_suffix("tak") {
-		if Type::parse(base).is_some() { return Ok((base, ParamMode::Take)); }
+		if !base.is_empty() && (Type::parse(base).is_some() || is_identifier(base)) {
+			return Ok((base, ParamMode::Take));
+		}
 	}
 	if let Some(base) = token.text.strip_suffix("mu") {
-		if Type::parse(base).is_some() { return Ok((base, ParamMode::MutBorrow)); }
+		if !base.is_empty() && (Type::parse(base).is_some() || is_identifier(base)) {
+			return Ok((base, ParamMode::MutBorrow));
+		}
 	}
-	if Type::parse(&token.text).is_some() { return Ok((&token.text, ParamMode::Borrow)); }
+	if Type::parse(&token.text).is_some() || is_identifier(&token.text) {
+		return Ok((&token.text, ParamMode::Borrow));
+	}
 	Err(CompileError::new(token, format!("unknown type or invalid modifier in {:?}; use a base type optionally followed immediately by `mu` or `tak`", token.text)))
+}
+
+pub(crate) fn resolve_type_name(name: &str) -> Type {
+	Type::parse(name).unwrap_or_else(|| Type::Struct(name.to_string()))
 }
 
 /// 語法解析器：負責將 token 序列轉成 AST。
@@ -48,7 +58,9 @@ impl Parser {
 				if tokens.get(cursor).is_some_and(|t| t.text == ":") { cursor += 1; }
 				let Some(type_token) = tokens.get(cursor) else { break; };
 				let base = type_token.text.strip_suffix("tak").or_else(|| type_token.text.strip_suffix("mu")).unwrap_or(&type_token.text);
-				if Type::parse(base).filter(|ty| *ty != Type::Void).is_none() { break; }
+				// Accept built-in types or identifiers (struct names)
+				if base.is_empty() || base == "void" { break; }
+				if Type::parse(base).is_none() && !is_identifier(base) { break; }
 				count += 1; cursor += 1;
 				if tokens.get(cursor).is_some_and(|t| t.text == ",") { cursor += 1; }
 			}
@@ -69,11 +81,40 @@ impl Parser {
 		if is_identifier(&self.current().text) { Ok(self.take()) } else { Err(CompileError::new(self.current(), "expected identifier")) }
 	}
 
-	pub(crate) fn parse(mut self) -> Result<Vec<Function>, CompileError> {
+	pub(crate) fn parse(mut self) -> Result<Program, CompileError> {
+		let mut structs = Vec::new();
 		let mut functions = Vec::new();
-		while self.current().text != "<eof>" { functions.push(self.function()?); }
+		while self.current().text != "<eof>" {
+			if self.current().text == "struct" {
+				structs.push(self.struct_def()?);
+			} else {
+				functions.push(self.function()?);
+			}
+		}
 		if functions.is_empty() { return Err(CompileError::new(self.current(), "expected at least one function")); }
-		Ok(functions)
+		Ok(Program { structs, functions })
+	}
+
+	fn struct_def(&mut self) -> Result<StructDef, CompileError> {
+		let start = self.expect("struct")?;
+		let name = self.identifier()?.text;
+		self.expect("{")?;
+		let mut fields = Vec::new();
+		let mut seen = std::collections::HashSet::new();
+		while self.current().text != "}" && self.current().text != "<eof>" {
+			let field_name = self.identifier()?.text;
+			if !seen.insert(field_name.clone()) {
+				return Err(CompileError::new(self.current(), format!("duplicate field {field_name:?} in struct {name:?}")));
+			}
+			let type_token = self.identifier()?;
+			let (base, _) = parse_parameter_type(&type_token)?;
+			// MVP: reject nested struct / array fields at parse for now? No, leave to checker
+			let ty = resolve_type_name(base);
+			self.expect(";")?;
+			fields.push((field_name, ty));
+		}
+		self.expect("}")?;
+		Ok(StructDef { name, fields, line: start.line })
 	}
 
 	fn function(&mut self) -> Result<Function, CompileError> {
@@ -88,7 +129,8 @@ impl Parser {
 			self.accept(":");
 			let type_token = self.identifier()?;
 			let (base, mode) = parse_parameter_type(&type_token)?;
-			let ty = Type::parse(base).filter(|ty| *ty != Type::Void).ok_or_else(|| CompileError::new(&type_token, format!("invalid parameter type {:?}", type_token.text)))?;
+			let ty = resolve_type_name(base);
+			if ty == Type::Void { return Err(CompileError::new(&type_token, format!("invalid parameter type {:?}", type_token.text))); }
 			let mode = if mutable && mode == ParamMode::Borrow { ParamMode::MutBorrow } else { mode };
 			params.push(Param { name: param.text, ty, mode, mutable_binding: mutable || mode.mutable_binding() });
 			if self.accept(",") { continue; }
@@ -97,7 +139,7 @@ impl Parser {
 		if parenthesized { self.expect(")")?; }
 		self.expect("->")?;
 		let return_token = self.identifier()?;
-		let return_type = Type::parse(&return_token.text).ok_or_else(|| CompileError::new(&return_token, "unknown return type"))?;
+		let return_type = resolve_type_name(&return_token.text);
 		let body = self.block()?;
 		Ok(Function { name, params, return_type, body, line: start.line })
 	}
@@ -143,11 +185,11 @@ impl Parser {
 				};
 				return Ok(Stmt { kind: StmtKind::Let { name, ty: element_type, mutable, array_len: Some(elements.len()), value }, token: start });
 			}
-			if Type::parse(base).is_some() && self.peek(2).text == "=" {
+			if (Type::parse(base).is_some() || is_identifier(base)) && self.peek(2).text == "=" {
 				let name = self.take().text;
 				let type_token = self.take();
 				let base = type_token.text.strip_suffix("tak").or_else(|| type_token.text.strip_suffix("mu")).unwrap_or(&type_token.text);
-				let ty = Type::parse(base).unwrap();
+				let ty = resolve_type_name(base);
 				if ty == Type::Void { return Err(CompileError::new(&start, "variables cannot have type void")); }
 				self.expect("=")?;
 				let value = self.expression(1)?;
@@ -158,6 +200,20 @@ impl Parser {
 				let name = self.take().text; self.take();
 				let value = self.expression(1)?; self.expect(";")?;
 				return Ok(Stmt { kind: StmtKind::Assign { name, value }, token: start });
+			}
+			if self.peek(1).text == "." {
+				// field assignment: p.x = ...  or chained a.b.c =
+				let mut target = Expr { kind: ExprKind::Name(self.take().text), token: start.clone(), ty: None };
+				while self.accept(".") {
+					let field = self.identifier()?;
+					target = Expr { kind: ExprKind::FieldAccess { target: Box::new(target), field: field.text.clone() }, token: field, ty: None };
+				}
+				if self.accept("=") {
+					let value = self.expression(1)?;
+					self.expect(";")?;
+					return Ok(Stmt { kind: StmtKind::AssignField { target, value }, token: start });
+				}
+				return Err(CompileError::new(&start, "field access is only allowed in expressions or assignments"));
 			}
 			if self.peek(1).text == "[" {
 				let name = self.take().text;
@@ -229,6 +285,11 @@ impl Parser {
 				let index = self.expression(1)?;
 				self.expect("]")?;
 				left = Expr { kind: ExprKind::Index(Box::new(left), Box::new(index)), token, ty: None };
+				continue;
+			}
+			if self.accept(".") {
+				let field = self.identifier()?;
+				left = Expr { kind: ExprKind::FieldAccess { target: Box::new(left), field: field.text.clone() }, token: field, ty: None };
 				continue;
 			}
 			let Some((op, precedence)) = binary_operator(&self.current().text) else { break; };
@@ -334,6 +395,24 @@ impl Parser {
 			if self.current().text != ")" { loop { args.push(self.expression(1)?); if !self.accept(",") { break; } } }
 			self.expect(")")?;
 			return Ok(Expr { kind: ExprKind::Call(name, args), token, ty: None });
+		}
+		// Struct init: Name { field = expr, ... }
+		// Distinguish from block by requiring `field =` after `{`
+		if self.current().text == "{" && is_identifier(&self.peek(1).text) && self.peek(2).text == "=" {
+			self.take(); // {
+			let mut fields = Vec::new();
+			if self.current().text != "}" {
+				loop {
+					let field = self.identifier()?.text;
+					self.expect("=")?;
+					let value = self.expression(1)?;
+					fields.push((field, value));
+					if !self.accept(",") { break; }
+					if self.current().text == "}" { break; }
+				}
+			}
+			self.expect("}")?;
+			return Ok(Expr { kind: ExprKind::StructInit { name, fields }, token, ty: None });
 		}
 		if let Some(&arity) = self.arities.get(&name) {
 			if arity > 0 && starts_expression(self.current()) {
