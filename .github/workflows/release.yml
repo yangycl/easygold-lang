@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install GCC
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Test
+        run: cargo test
+        env:
+          EASYGOLD_STDLIB: ${{ github.workspace }}/stdlib
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Package
+        id: pkg
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          NAME="easygold-${VERSION}-${TARGET}"
+          OUT="dist/${NAME}"
+          mkdir -p "$OUT/stdlib"
+          cp target/release/easygold "$OUT/"
+          strip "$OUT/easygold" || true
+          cp stdlib/io.h stdlib/io.c "$OUT/stdlib/"
+          cat > "$OUT/README.txt" << EOF
+          EasyGold compiler ${VERSION}
+
+          Keep easygold and stdlib/ together when installing.
+
+            easygold
+            stdlib/io.h
+            stdlib/io.c
+
+          Or: export EASYGOLD_STDLIB=/path/to/stdlib
+
+          Example:
+
+            usstd io;
+            fn main -> i32 {
+                println "hello";
+                return 0;
+            }
+          EOF
+          mkdir -p dist
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          echo "asset=dist/${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
+          ls -la dist/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: EasyGold ${{ github.ref_name }}
+          body: |
+            EasyGold compiler release `${{ github.ref_name }}`.
+
+            **Install**
+            1. Download the `.tar.gz` asset
+            2. Extract — keep `easygold` next to `stdlib/`
+            3. Put `easygold` on your `PATH`, or set `EASYGOLD_STDLIB` to the extracted `stdlib` directory
+
+            **Example**
+            ```easygold
+            usstd io;
+            fn main -> i32 {
+                println "hello";
+                return 0;
+            }
+            ```
+          files: ${{ steps.pkg.outputs.asset }}
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install GCC (for runtime tests)
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Test
+        run: cargo test
+        env:
+          EASYGOLD_STDLIB: ${{ github.workspace }}/stdlib
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Smoke usstd io
+        run: |
+          cat > /tmp/hello.eg << 'EOF'
+          usstd io;
+          fn main -> i32 {
+              println "ci ok";
+              return 0;
+          }
+          EOF
+          ./target/release/easygold /tmp/hello.eg -o /tmp/hello_eg --run
+        env:
+          EASYGOLD_STDLIB: ${{ github.workspace }}/stdlib
