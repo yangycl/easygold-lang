@@ -382,3 +382,43 @@ fn main -> i32 {
 		assert!(e.message.contains("UseAfterMove") || e.message.contains("moved") || e.message.contains("move"), "got: {}", e.message);
 	}
 }
+
+#[test]
+fn usstd_io_println_typechecks_and_emits_c() {
+	let source = r#"
+usstd io;
+fn main -> i32 {
+    println "hello from stdlib";
+    return 0;
+}
+"#;
+	check_source(source).expect("usstd io + println should typecheck");
+	let c = compile(source).expect("should generate C");
+	assert!(c.contains("eg_println"), "expected eg_println in generated C:\n{c}");
+	assert!(c.contains("eg_println") || c.contains("void eg_println"), "header or call missing");
+}
+
+#[test]
+fn usstd_unknown_lib_rejected() {
+	let source = r#"
+usstd nosuchlib;
+fn main -> i32 {
+    return 0;
+}
+"#;
+	let err = check_source(source).expect_err("unknown usstd must fail");
+	assert!(err.message.contains("unknown standard library") || err.message.contains("nosuchlib"), "got: {}", err.message);
+}
+
+#[test]
+fn usstd_duplicate_rejected() {
+	let source = r#"
+usstd io;
+usstd io;
+fn main -> i32 {
+    return 0;
+}
+"#;
+	let err = check_source(source).expect_err("duplicate usstd must fail");
+	assert!(err.message.contains("duplicate"), "got: {}", err.message);
+}

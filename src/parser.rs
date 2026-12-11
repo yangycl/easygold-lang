@@ -42,7 +42,19 @@ impl Parser {
 
 	fn collect_arities(tokens: &[Token]) -> HashMap<String, usize> {
 		let mut arities = HashMap::from([(String::from("print"), 1), (String::from("input"), 1)]);
+		// usstd 引入的標準庫函式也要有 arity，無括號呼叫才解析得起來
 		let mut i = 0;
+		while i + 1 < tokens.len() {
+			if tokens[i].text == "usstd" && is_identifier(&tokens[i + 1].text) {
+				if let Some(lib) = crate::stdlib_registry::find_lib(&tokens[i + 1].text) {
+					for f in lib.functions {
+						arities.insert(f.name.to_string(), f.params.len());
+					}
+				}
+			}
+			i += 1;
+		}
+		i = 0;
 		while i + 2 < tokens.len() {
 			if tokens[i].text != "fn" || !is_identifier(&tokens[i + 1].text) { i += 1; continue; }
 			let name = tokens[i + 1].text.clone();
@@ -82,17 +94,27 @@ impl Parser {
 	}
 
 	pub(crate) fn parse(mut self) -> Result<Program, CompileError> {
+		let mut usstds = Vec::new();
 		let mut structs = Vec::new();
 		let mut functions = Vec::new();
 		while self.current().text != "<eof>" {
-			if self.current().text == "struct" {
+			if self.current().text == "usstd" {
+				usstds.push(self.usstd_directive()?);
+			} else if self.current().text == "struct" {
 				structs.push(self.struct_def()?);
 			} else {
 				functions.push(self.function()?);
 			}
 		}
 		if functions.is_empty() { return Err(CompileError::new(self.current(), "expected at least one function")); }
-		Ok(Program { structs, functions })
+		Ok(Program { usstds, structs, functions })
+	}
+
+	fn usstd_directive(&mut self) -> Result<String, CompileError> {
+		self.expect("usstd")?;
+		let name = self.identifier()?.text;
+		self.expect(";")?;
+		Ok(name)
 	}
 
 	fn struct_def(&mut self) -> Result<StructDef, CompileError> {
