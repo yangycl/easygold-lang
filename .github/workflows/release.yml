@@ -38,7 +38,7 @@ jobs:
           mkdir -p "$OUT/stdlib"
           cp target/release/easygold "$OUT/"
           strip "$OUT/easygold" || true
-          cp stdlib/io.h stdlib/io.c "$OUT/stdlib/"
+          cp stdlib/io.h stdlib/io.c stdlib/fs.h stdlib/fs.c "$OUT/stdlib/"
           cat > "$OUT/README.txt" << EOF
           EasyGold compiler ${VERSION}
 
@@ -47,6 +47,8 @@ jobs:
             easygold
             stdlib/io.h
             stdlib/io.c
+            stdlib/fs.h
+            stdlib/fs.c
 
           Or: export EASYGOLD_STDLIB=/path/to/stdlib
 

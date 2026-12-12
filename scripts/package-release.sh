@@ -4,6 +4,8 @@
 #          easygold
 #          stdlib/io.h
 #          stdlib/io.c
+#          stdlib/fs.h
+#          stdlib/fs.c
 #          README.txt
 set -euo pipefail
 
@@ -21,7 +23,7 @@ echo "==> assembling ${OUT}"
 rm -rf "$OUT"
 mkdir -p "$OUT/stdlib"
 cp target/release/easygold "$OUT/"
-cp stdlib/io.h stdlib/io.c "$OUT/stdlib/"
+cp stdlib/io.h stdlib/io.c stdlib/fs.h stdlib/fs.c "$OUT/stdlib/"
 
 cat > "$OUT/README.txt" << EOF
 EasyGold compiler ${VERSION}
@@ -33,6 +35,8 @@ Layout (keep these together when installing):
   stdlib/
     io.h            headers used by usstd
     io.c            sources linked when you write: usstd io;
+    fs.h            filesystem types and functions
+    fs.c            filesystem implementation linked by usstd fs;
 
 Install example:
 

@@ -399,6 +399,79 @@ fn main -> i32 {
 }
 
 #[test]
+fn usstd_fs_registers_and_emits_its_header() {
+	let source = "usstd fs; fn main -> i32 { return 0; }";
+	check_source(source).expect("usstd fs should typecheck");
+	let c = compile(source).expect("should generate C with the fs header");
+	assert!(c.contains("struct file_or_dir"));
+	assert!(c.contains("EG_FS_FILE_OR_DIR_TYPE_FILE"));
+}
+
+#[test]
+fn fs_objects_read_write_and_identify_paths() {
+	if Command::new("gcc").arg("--version").output().is_err() { return; }
+	let dir = env::temp_dir().join(format!("easygold-fs-{}", process::id()));
+	fs::create_dir_all(&dir).unwrap();
+	let c_path = dir.join("fs-test.c");
+	let executable = dir.join("fs-test");
+	let harness = r#"
+#include "fs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    char file_path[4096];
+    char directory_path[4096];
+    if (argc != 2) return 1;
+    if (snprintf(file_path, sizeof(file_path), "%s/data.bin", argv[1]) < 0) return 2;
+    if (snprintf(directory_path, sizeof(directory_path), "%s/subdir", argv[1]) < 0) return 3;
+
+    struct file file;
+    if (eg_fs_file_init(&file, file_path) != 0) return 4;
+    const unsigned char expected[] = {'f', 's', '\0', 'd', 'a', 't', 'a'};
+    if (eg_fs_file_write(&file, expected, sizeof(expected)) != EG_FS_WRITE_FILE_SUCCESS) return 5;
+    size_t size = 0;
+    char *contents = eg_fs_file_read(&file, &size);
+    if (contents == NULL || size != sizeof(expected) || memcmp(contents, expected, size) != 0) return 6;
+    free(contents);
+    if (eg_fs_file_or_dir_type(file_path) != EG_FS_FILE_OR_DIR_TYPE_FILE) return 7;
+
+    struct file_or_dir entry;
+    if (eg_fs_file_or_dir_open(&entry, file_path) != 0) return 8;
+    if (entry.type != EG_FS_FILE_OR_DIR_TYPE_FILE) return 9;
+    eg_fs_file_or_dir_destroy(&entry);
+    eg_fs_file_destroy(&file);
+
+    struct directory directory;
+    if (eg_fs_directory_init(&directory, directory_path) != 0) return 10;
+    if (eg_fs_directory_create(&directory) != 0 || !eg_fs_directory_exists(&directory)) return 11;
+    if (eg_fs_file_or_dir_open(&entry, directory_path) != 0) return 12;
+    if (entry.type != EG_FS_FILE_OR_DIR_TYPE_DIR) return 13;
+    eg_fs_file_or_dir_destroy(&entry);
+    eg_fs_directory_destroy(&directory);
+
+    if (eg_fs_file_or_dir_type("path-that-does-not-exist") != EG_FS_FILE_OR_DIR_TYPE_UNKNOWN) return 14;
+    return 0;
+}
+"#;
+	fs::write(&c_path, harness).unwrap();
+	let build = Command::new("gcc")
+		.args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+		.arg("-Istdlib")
+		.arg(&c_path)
+		.arg("stdlib/fs.c")
+		.arg("-o")
+		.arg(&executable)
+		.output()
+		.unwrap();
+	assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+	let output = Command::new(&executable).arg(&dir).output().unwrap();
+	assert!(output.status.success(), "fs test returned {}", output.status);
+	let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn usstd_unknown_lib_rejected() {
 	let source = r#"
 usstd nosuchlib;

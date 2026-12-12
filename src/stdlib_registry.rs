@@ -72,12 +72,20 @@ const IO_FNS: &[StdFn] = &[
 	},
 ];
 
-pub(crate) static LIBS: &[StdLib] = &[StdLib {
-	name: "io",
-	header: "io.h",
-	source: "io.c",
-	functions: IO_FNS,
-}];
+pub(crate) static LIBS: &[StdLib] = &[
+	StdLib {
+		name: "io",
+		header: "io.h",
+		source: "io.c",
+		functions: IO_FNS,
+	},
+	StdLib {
+		name: "fs",
+		header: "fs.h",
+		source: "fs.c",
+		functions: &[],
+	},
+];
 
 pub(crate) fn find_lib(name: &str) -> Option<&'static StdLib> {
 	LIBS.iter().find(|lib| lib.name == name)
