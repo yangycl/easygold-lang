@@ -5,6 +5,7 @@ mod checker;
 mod codegen;
 mod error;
 mod parser;
+mod stdlib_registry;
 #[cfg(test)]
 mod tests;
 mod token;
@@ -69,7 +70,11 @@ fn run() -> Result<i32, String> {
 		return Ok(0);
 	}
 
-	let c_source = codegen::compile(&source).map_err(|error| format!("{}:{error}", options.source.display()))?;
+	let program = checker::parse_and_check(&source).map_err(|error| format!("{}:{error}", options.source.display()))?;
+	let c_source = {
+		let mut generator = codegen::CGenerator::new(&program);
+		generator.generate(&program)
+	};
 	let c_path = options.source.with_extension("c");
 	fs::write(&c_path, c_source).map_err(|error| format!("{}: {error}", c_path.display()))?;
 	if options.emit_c_only {
@@ -77,24 +82,59 @@ fn run() -> Result<i32, String> {
 		return Ok(0);
 	}
 
+	// 收集 usstd 對應的 stdlib/*.c，與執行檔同包的 stdlib/ 一併連結
+	let mut extra_sources: Vec<PathBuf> = Vec::new();
+	if !program.usstds.is_empty() {
+		let root = stdlib_registry::resolve_stdlib_root().ok_or_else(|| {
+			"stdlib not found: place a `stdlib/` directory next to the easygold executable \
+			 (release layout), or set EASYGOLD_STDLIB, or run from the crate root"
+				.to_string()
+		})?;
+		for lib_name in &program.usstds {
+			let lib = stdlib_registry::find_lib(lib_name)
+				.ok_or_else(|| format!("unknown standard library {lib_name:?}"))?;
+			let path = stdlib_registry::lib_source_path(&root, lib);
+			if !path.is_file() {
+				return Err(format!(
+					"stdlib source missing: {} (usstd {lib_name})",
+					path.display()
+				));
+			}
+			extra_sources.push(path);
+		}
+	}
+
 	let executable = options.output.unwrap_or_else(|| options.source.with_extension(""));
-	let status = Command::new("gcc")
-		.args(["-std=c11", "-Wall", "-Wextra", "-fwrapv"])
-		.arg(&c_path)
-		.arg("-o")
-		.arg(&executable)
+	let mut cmd = Command::new("gcc");
+	cmd.args(["-std=c11", "-Wall", "-Wextra", "-fwrapv"]);
+	cmd.arg(&c_path);
+	for path in &extra_sources {
+		cmd.arg(path);
+	}
+	// stdlib 標頭若未內嵌成功，仍可用 -I 後援
+	if let Some(root) = stdlib_registry::resolve_stdlib_root() {
+		cmd.arg(format!("-I{}", root.display()));
+	}
+	cmd.arg("-o").arg(&executable);
+	let status = cmd
 		.status()
 		.map_err(|error| format!("could not invoke gcc: {error}"))?;
-	if !status.success() { return Ok(status.code().unwrap_or(1)); }
+	if !status.success() {
+		return Ok(status.code().unwrap_or(1));
+	}
 
 	println!("Built {} (generated {})", executable.display(), c_path.display());
 	if options.run {
 		let executable_path = if executable.is_absolute() {
 			executable
 		} else {
-			env::current_dir().map_err(|error| error.to_string())?.join(executable)
+			env::current_dir()
+				.map_err(|error| error.to_string())?
+				.join(executable)
 		};
-		let status = Command::new(executable_path).status().map_err(|error| format!("could not run executable: {error}"))?;
+		let status = Command::new(executable_path)
+			.status()
+			.map_err(|error| format!("could not run executable: {error}"))?;
 		return Ok(status.code().unwrap_or(1));
 	}
 	Ok(0)

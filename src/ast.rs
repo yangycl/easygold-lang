@@ -93,6 +93,8 @@ pub(crate) struct Function {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
+	/// `usstd io;` 等標準庫引用（順序保留；合法性由 checker 驗證）
+	pub(crate) usstds: Vec<String>,
 	pub(crate) structs: Vec<StructDef>,
 	pub(crate) functions: Vec<Function>,
 }

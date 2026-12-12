@@ -3,6 +3,7 @@
 use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Program, Stmt, StmtKind, StructDef, Type, UnaryOp, Update};
 use crate::checker::parse_and_check;
 use crate::error::CompileError;
+use crate::stdlib_registry::{self, std_fn_params};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 
@@ -11,6 +12,9 @@ pub(crate) struct CGenerator {
 	needs_bounds_check: bool,
 	helpers: Vec<String>,
 	signatures: HashMap<String, Vec<Param>>,
+	/// EasyGold 函式名 → C 符號（標準庫用，例如 println → eg_println）
+	std_c_names: HashMap<String, String>,
+	usstds: Vec<String>,
 	structs: Vec<StructDef>,
 	mut_borrow_params: HashSet<String>,
 	struct_ptr_params: HashSet<String>,
@@ -19,11 +23,29 @@ pub(crate) struct CGenerator {
 
 impl CGenerator {
 	pub(crate) fn new(program: &Program) -> Self {
+		let mut signatures: HashMap<String, Vec<Param>> = program
+			.functions
+			.iter()
+			.map(|f| (f.name.clone(), f.params.clone()))
+			.collect();
+		let mut std_c_names = HashMap::new();
+		for lib_name in &program.usstds {
+			if let Some(lib) = stdlib_registry::find_lib(lib_name) {
+				for f in lib.functions {
+					signatures
+						.entry(f.name.to_string())
+						.or_insert_with(|| std_fn_params(f));
+					std_c_names.insert(f.name.to_string(), f.c_name.to_string());
+				}
+			}
+		}
 		let mut generator = Self {
 			needs_concat: false,
 			needs_bounds_check: false,
 			helpers: Vec::new(),
-			signatures: program.functions.iter().map(|f| (f.name.clone(), f.params.clone())).collect(),
+			signatures,
+			std_c_names,
+			usstds: program.usstds.clone(),
 			structs: program.structs.clone(),
 			mut_borrow_params: HashSet::new(),
 			struct_ptr_params: HashSet::new(),
@@ -83,6 +105,30 @@ impl CGenerator {
 
 	pub(crate) fn generate(&mut self, program: &Program) -> String {
 		let mut out = String::from("#include <stdbool.h>\n#include <stdint.h>\n#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <limits.h>\n#include <string.h>\n\n");
+		// usstd：內嵌標頭內容（不依賴 -I），並在連結時帶上對應 .c
+		if let Some(root) = stdlib_registry::resolve_stdlib_root() {
+			for lib_name in &self.usstds {
+				if let Some(lib) = stdlib_registry::find_lib(lib_name) {
+					match stdlib_registry::read_header(&root, lib) {
+						Ok(header) => {
+							let _ = writeln!(out, "/* usstd {lib_name} */");
+							out.push_str(&header);
+							out.push_str("\n\n");
+						}
+						Err(err) => {
+							let _ = writeln!(out, "/* warning: {err} */");
+						}
+					}
+				}
+			}
+		} else if !self.usstds.is_empty() {
+			for lib_name in &self.usstds {
+				if let Some(lib) = stdlib_registry::find_lib(lib_name) {
+					let _ = writeln!(out, "#include \"{}\"", lib.header);
+				}
+			}
+			out.push('\n');
+		}
 		if self.needs_concat { out.push_str(STRING_HELPER); out.push('\n'); }
 		if self.needs_bounds_check { out.push_str(ARRAY_BOUNDS_HELPER); out.push('\n'); }
 		for helper in &self.helpers { out.push_str(&self.division_helper(helper)); out.push('\n'); }
@@ -250,7 +296,16 @@ impl CGenerator {
 					let value = self.expr(arg);
 					if let Some(param) = params.and_then(|items| items.get(index)) {
 						if param.mode == ParamMode::MutBorrow {
-							if let ExprKind::Name(variable) = &arg.kind { return format!("&{}", self.name_ref(variable)); }
+							// MutBorrow 參數：傳位址。若引數已是 &mu x，取內部變數名。
+							match &arg.kind {
+								ExprKind::Name(variable) => return format!("&{}", self.name_ref(variable)),
+								ExprKind::Unary(UnaryOp::MutBorrow, inner) => {
+									if let ExprKind::Name(variable) = &inner.kind {
+										return format!("&{}", self.name_ref(variable));
+									}
+								}
+								_ => {}
+							}
 						}
 						if param.mode == ParamMode::Borrow && matches!(param.ty, Type::Struct(_)) {
 							if let ExprKind::Name(variable) = &arg.kind { return format!("&{}", self.name_ref(variable)); }
@@ -258,7 +313,12 @@ impl CGenerator {
 					}
 					value
 				}).collect::<Vec<_>>().join(", ");
-				format!("{}({rendered})", c_fn(name))
+				let callee = self
+					.std_c_names
+					.get(name)
+					.cloned()
+					.unwrap_or_else(|| c_fn(name));
+				format!("{callee}({rendered})")
 			}
 			ExprKind::StructInit { name, fields } => {
 				let parts = fields.iter().map(|(field, value)| format!(".{} = {}", field, self.expr(value))).collect::<Vec<_>>().join(", ");

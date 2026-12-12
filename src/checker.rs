@@ -3,6 +3,7 @@
 use crate::ast::{BinaryOp, Expr, ExprKind, Function, Param, ParamMode, Program, Stmt, StmtKind, StructDef, Type, UnaryOp, Update};
 use crate::parser::Parser;
 use crate::error::CompileError;
+use crate::stdlib_registry::{self, std_fn_params};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -34,7 +35,21 @@ pub(crate) struct Checker {
 
 impl Checker {
 	pub(crate) fn new(program: &Program) -> Self {
-		let signatures = program.functions.iter().map(|f| (f.name.clone(), (f.params.clone(), f.return_type.clone()))).collect();
+		let mut signatures: HashMap<String, (Vec<Param>, Type)> = program
+			.functions
+			.iter()
+			.map(|f| (f.name.clone(), (f.params.clone(), f.return_type.clone())))
+			.collect();
+		// 註冊 usstd 引入的標準庫函式，供呼叫檢查使用
+		for lib_name in &program.usstds {
+			if let Some(lib) = stdlib_registry::find_lib(lib_name) {
+				for f in lib.functions {
+					signatures
+						.entry(f.name.to_string())
+						.or_insert_with(|| (std_fn_params(f), f.return_type.clone()));
+				}
+			}
+		}
 		let structs = program.structs.iter().map(|s| (s.name.clone(), s.clone())).collect();
 		Self { functions: signatures, structs, scopes: Vec::new(), return_type: Type::Void }
 	}
@@ -416,6 +431,19 @@ impl Checker {
 
 pub(crate) fn parse_and_check(source: &str) -> Result<Program, CompileError> {
 	let mut program = Parser::new(source)?.parse()?;
+	// usstd: 檢查庫名是否存在、是否重複
+	let mut seen_libs = HashMap::new();
+	for lib_name in &program.usstds {
+		if seen_libs.insert(lib_name.clone(), ()).is_some() {
+			return Err(CompileError::global(format!("duplicate usstd {lib_name:?}")));
+		}
+		if stdlib_registry::find_lib(lib_name).is_none() {
+			let known = stdlib_registry::all_lib_names().join(", ");
+			return Err(CompileError::global(format!(
+				"unknown standard library {lib_name:?}; known: [{known}]"
+			)));
+		}
+	}
 	// Pass 1: register structs
 	let mut struct_names = HashMap::new();
 	for sdef in &program.structs {
@@ -436,6 +464,19 @@ pub(crate) fn parse_and_check(source: &str) -> Result<Program, CompileError> {
 	let mut names = HashMap::new();
 	for function in &program.functions {
 		if names.insert(function.name.clone(), ()).is_some() { return Err(CompileError { line: function.line, column: 1, message: format!("duplicate function {:?}", function.name) }); }
+	}
+	// 使用者函式不可與已 usstd 的標準庫函式同名
+	for lib_name in &program.usstds {
+		if let Some(lib) = stdlib_registry::find_lib(lib_name) {
+			for f in lib.functions {
+				if names.contains_key(f.name) {
+					return Err(CompileError::global(format!(
+						"function {:?} conflicts with standard library `{lib_name}`",
+						f.name
+					)));
+				}
+			}
+		}
 	}
 	let mut checker = Checker::new(&program);
 	checker.check(&mut program.functions)?;
