@@ -72,6 +72,57 @@ const IO_FNS: &[StdFn] = &[
 	},
 ];
 
+const FS_FNS: &[StdFn] = &[
+	StdFn {
+		name: "read_file",
+		params: &[
+			StdParam { name: "path", ty: Type::String, mode: ParamMode::Borrow },
+			StdParam { name: "contents", ty: Type::String, mode: ParamMode::MutBorrow },
+		],
+		return_type: Type::I32,
+		c_name: "eg_fs_read_text",
+	},
+	StdFn {
+		name: "write_file",
+		params: &[
+			StdParam { name: "path", ty: Type::String, mode: ParamMode::Borrow },
+			StdParam { name: "contents", ty: Type::String, mode: ParamMode::Borrow },
+		],
+		return_type: Type::I32,
+		c_name: "eg_fs_write_text",
+	},
+	StdFn {
+		name: "path_type",
+		params: &[StdParam { name: "path", ty: Type::String, mode: ParamMode::Borrow }],
+		return_type: Type::I32,
+		c_name: "eg_fs_file_or_dir_type",
+	},
+	StdFn {
+		name: "create_directory",
+		params: &[StdParam { name: "path", ty: Type::String, mode: ParamMode::Borrow }],
+		return_type: Type::I32,
+		c_name: "eg_fs_create_directory",
+	},
+	StdFn {
+		name: "is_file",
+		params: &[StdParam { name: "path", ty: Type::String, mode: ParamMode::Borrow }],
+		return_type: Type::Bool,
+		c_name: "eg_fs_is_file",
+	},
+	StdFn {
+		name: "is_directory",
+		params: &[StdParam { name: "path", ty: Type::String, mode: ParamMode::Borrow }],
+		return_type: Type::Bool,
+		c_name: "eg_fs_is_directory",
+	},
+	StdFn {
+		name: "free_file_contents",
+		params: &[StdParam { name: "contents", ty: Type::String, mode: ParamMode::Take }],
+		return_type: Type::Void,
+		c_name: "eg_fs_free_file_contents",
+	},
+];
+
 pub(crate) static LIBS: &[StdLib] = &[
 	StdLib {
 		name: "io",
@@ -83,7 +134,7 @@ pub(crate) static LIBS: &[StdLib] = &[
 		name: "fs",
 		header: "fs.h",
 		source: "fs.c",
-		functions: &[],
+		functions: FS_FNS,
 	},
 ];
 

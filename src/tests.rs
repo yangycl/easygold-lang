@@ -400,11 +400,84 @@ fn main -> i32 {
 
 #[test]
 fn usstd_fs_registers_and_emits_its_header() {
-	let source = "usstd fs; fn main -> i32 { return 0; }";
-	check_source(source).expect("usstd fs should typecheck");
+	let source = r#"
+usstd fs;
+fn main -> i32 {
+    contents stringmu = "";
+    status i32mu = read_file "input.txt" contents;
+    status = write_file "output.txt" contents;
+    kind i32 = path_type "output.txt";
+    created i32 = create_directory "folder";
+    file bool = is_file "output.txt";
+    directory bool = is_directory "folder";
+    free_file_contents contents;
+    return 0;
+}
+"#;
+	check_source(source).expect("fs functions should typecheck");
 	let c = compile(source).expect("should generate C with the fs header");
 	assert!(c.contains("struct file_or_dir"));
 	assert!(c.contains("EG_FS_FILE_OR_DIR_TYPE_FILE"));
+	assert!(c.contains("eg_fs_read_text"));
+	assert!(c.contains("eg_fs_write_text"));
+	assert!(c.contains("eg_fs_create_directory"));
+	assert!(c.contains("eg_fs_free_file_contents"));
+}
+
+#[test]
+fn usstd_fs_functions_compile_and_run_from_easygold() {
+	if Command::new("gcc").arg("--version").output().is_err() { return; }
+	let dir = env::temp_dir().join(format!("easygold-fs-stdlib-{}", process::id()));
+	fs::create_dir_all(&dir).unwrap();
+	let subdir = dir.join("created");
+	let file_path = subdir.join("data.txt");
+	let source = format!(r#"
+usstd fs;
+fn main -> i32 {{
+    create_status i32 = create_directory "{}";
+    if create_status != 0 {{ return 1; }}
+    write_status i32 = write_file "{}" "hello filesystem";
+    if write_status != 0 {{ return 2; }}
+    contents stringmu = "";
+    read_status i32 = read_file "{}" contents;
+    if read_status != 0 {{ return 3; }}
+    print contents;
+    print is_file "{}";
+    print is_directory "{}";
+    print path_type "{}";
+    print path_type "{}";
+    print path_type "{}";
+    free_file_contents contents;
+    return 0;
+}}
+"#,
+		subdir.display(),
+		file_path.display(),
+		file_path.display(),
+		file_path.display(),
+		subdir.display(),
+		file_path.display(),
+		subdir.display(),
+		dir.join("missing").display(),
+	);
+	let c = compile(&source).expect("EasyGold fs calls should compile");
+	let c_path = dir.join("fs-stdlib.c");
+	let executable = dir.join("fs-stdlib");
+	fs::write(&c_path, c).unwrap();
+	let build = Command::new("gcc")
+		.args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+		.arg("-Istdlib")
+		.arg(&c_path)
+		.arg("stdlib/fs.c")
+		.arg("-o")
+		.arg(&executable)
+		.output()
+		.unwrap();
+	assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+	let output = Command::new(&executable).output().unwrap();
+	assert!(output.status.success(), "fs program returned {}", output.status);
+	assert_eq!(String::from_utf8_lossy(&output.stdout), "hello filesystem\ntrue\ntrue\n0\n1\n2\n");
+	let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -435,6 +508,8 @@ int main(int argc, char **argv) {
     char *contents = eg_fs_file_read(&file, &size);
     if (contents == NULL || size != sizeof(expected) || memcmp(contents, expected, size) != 0) return 6;
     free(contents);
+    const char *text_contents = NULL;
+    if (eg_fs_read_text(file_path, &text_contents) == 0 || text_contents != NULL) return 15;
     if (eg_fs_file_or_dir_type(file_path) != EG_FS_FILE_OR_DIR_TYPE_FILE) return 7;
 
     struct file_or_dir entry;

@@ -4,6 +4,7 @@
 #ifndef EASYGOLD_STDLIB_FS_H
 #define EASYGOLD_STDLIB_FS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 enum eg_fs_write_file_result {
@@ -66,5 +67,13 @@ int eg_fs_directory_exists(const struct directory *directory);
 /* Inspect a path and initialize the matching tagged object. */
 int eg_fs_file_or_dir_open(struct file_or_dir *entry, const char *path);
 void eg_fs_file_or_dir_destroy(struct file_or_dir *entry);
+
+/* EasyGold-facing path-based helpers. Text reads reject embedded NUL bytes. */
+int eg_fs_read_text(const char *path, const char **out_contents);
+int eg_fs_write_text(const char *path, const char *contents);
+int eg_fs_create_directory(const char *path);
+bool eg_fs_is_file(const char *path);
+bool eg_fs_is_directory(const char *path);
+void eg_fs_free_file_contents(const char *contents);
 
 #endif /* EASYGOLD_STDLIB_FS_H */

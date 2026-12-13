@@ -231,3 +231,54 @@ void eg_fs_file_or_dir_destroy(struct file_or_dir *entry) {
     }
     entry->type = EG_FS_FILE_OR_DIR_TYPE_UNKNOWN;
 }
+
+int eg_fs_read_text(const char *path, const char **out_contents) {
+    if (out_contents == NULL) {
+        return -1;
+    }
+    *out_contents = NULL;
+
+    size_t size = 0;
+    char *contents = eg_fs_read_file(path, &size);
+    if (contents == NULL) {
+        return -1;
+    }
+    if (memchr(contents, '\0', size) != NULL) {
+        free(contents);
+        return -1;
+    }
+
+    *out_contents = contents;
+    return 0;
+}
+
+int eg_fs_write_text(const char *path, const char *contents) {
+    if (contents == NULL) {
+        return -1;
+    }
+    return eg_fs_write_file(path, contents, strlen(contents)) == EG_FS_WRITE_FILE_SUCCESS
+        ? 0
+        : -1;
+}
+
+int eg_fs_create_directory(const char *path) {
+    struct directory directory = {0};
+    if (eg_fs_directory_init(&directory, path) != 0) {
+        return -1;
+    }
+    int result = eg_fs_directory_create(&directory);
+    eg_fs_directory_destroy(&directory);
+    return result;
+}
+
+bool eg_fs_is_file(const char *path) {
+    return eg_fs_file_or_dir_type(path) == EG_FS_FILE_OR_DIR_TYPE_FILE;
+}
+
+bool eg_fs_is_directory(const char *path) {
+    return eg_fs_file_or_dir_type(path) == EG_FS_FILE_OR_DIR_TYPE_DIR;
+}
+
+void eg_fs_free_file_contents(const char *contents) {
+    free((void *)contents);
+}

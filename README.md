@@ -170,6 +170,30 @@ At present, `input` reads a single whitespace-delimited token (up to 1023 bytes 
 
 The checker reports use-after-move, immutable-to-mutable borrow errors, and aliasing conflicts when a variable is passed more than once with a mutable borrow or move. Returning a borrowed string is rejected to avoid a dangling reference.
 
+### Filesystem
+
+Import the filesystem standard library with `usstd fs;`. File operations return `0` on success and a nonzero value on failure:
+
+```text
+usstd fs;
+
+fn main -> i32 {
+    write_status i32 = write_file "notes.txt" "hello";
+    if write_status != 0 { return write_status; }
+
+    contents stringmu = "";
+    read_status i32 = read_file "notes.txt" contents;
+    if read_status != 0 { return read_status; }
+    print contents;
+    free_file_contents contents;
+
+    print is_file "notes.txt";
+    return 0;
+}
+```
+
+`create_directory` creates one directory whose parent already exists. `is_file` and `is_directory` return booleans. `path_type` returns `0` for a file, `1` for a directory, and `2` for an unknown or unsupported path. `read_file` reads text files; it fails if the file cannot be read or contains NUL bytes. The returned string is owned by the caller and should be released with `free_file_contents`.
+
 ## Comments
 
 ```text
